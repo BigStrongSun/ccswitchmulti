@@ -476,6 +476,28 @@ impl RequestForwarder {
         provider: &Provider,
         body: &Value,
     ) -> Result<Provider, ProxyError> {
+        // 外部 Agent API 请求由 handler 外部化成托管门面；这里按 route 目标重新
+        // 物化后必须把门面钉回去，否则会退回 native 透传、上游收到裸请求 401。
+        let external_managed = provider
+            .settings_config
+            .get("codexExternalManagedAuth")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let materialized =
+            self.materialize_codex_forward_attempt_provider_inner(app_type, provider, body)?;
+        Ok(if external_managed {
+            super::providers::apply_external_managed_codex_auth(materialized)
+        } else {
+            materialized
+        })
+    }
+
+    fn materialize_codex_forward_attempt_provider_inner(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        body: &Value,
+    ) -> Result<Provider, ProxyError> {
         if !matches!(app_type, AppType::Codex) {
             return Ok(provider.clone());
         }

@@ -1064,6 +1064,21 @@ pub fn materialize_codex_official_auth(
     materialized
 }
 
+/// 外部 Agent API 请求命中官方 native route 时，强制使用 CCSM 托管 OAuth。
+///
+/// handler 层先把 provider 外部化成 managed 门面，但 forwarder 会按 route 目标
+/// 重新物化，重新变回 native 透传（`codexNativeAuthPassthrough`），导致第三方
+/// 请求裸奔 401。materialize 之后调用本函数，把托管门面重新钉死。
+pub fn apply_external_managed_codex_auth(mut provider: Provider) -> Provider {
+    if let Some(settings) = provider.settings_config.as_object_mut() {
+        settings.remove(CODEX_NATIVE_AUTH_PASSTHROUGH);
+        settings.remove("codexExternalManagedAuth");
+    }
+    let meta = provider.meta.get_or_insert_with(ProviderMeta::default);
+    meta.provider_type = Some("codex_oauth".to_string());
+    provider
+}
+
 fn apply_codex_v2_auth_policy(
     policy: &CodexRouteAuthPolicy,
     settings: &mut Map<String, JsonValue>,
@@ -4262,6 +4277,40 @@ mod tests {
             ),
             ReasoningProjection::RawReasoningText
         );
+    }
+
+    #[test]
+    fn external_managed_auth_overrides_native_passthrough() {
+        // forwarder 按 route 目标重新物化后会退回 native 透传；外部化门面必须
+        // 覆盖它，否则第三方请求不带凭据、上游 401。
+        let provider = Provider::with_id(
+            "codex-multirouter::route::official".to_string(),
+            "Official".to_string(),
+            json!({
+                "codexNativeAuthPassthrough": true,
+                "codexExternalManagedAuth": true,
+                "codexResolvedRouteId": "official"
+            }),
+            None,
+        );
+        let external = apply_external_managed_codex_auth(provider);
+        assert!(external.is_codex_oauth());
+        assert_eq!(
+            external
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.provider_type.as_deref()),
+            Some("codex_oauth")
+        );
+        assert!(external
+            .settings_config
+            .get("codexNativeAuthPassthrough")
+            .is_none());
+        assert!(external
+            .settings_config
+            .get("codexExternalManagedAuth")
+            .is_none());
+        assert_eq!(external.settings_config["codexResolvedRouteId"], "official");
     }
 
     #[test]

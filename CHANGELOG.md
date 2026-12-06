@@ -5,6 +5,21 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-19] - 2026-12-07
+
+### Fixed
+
+- **External Agent API Kept Native Auth Through the Forwarder**: The
+  v3.20.4-18 fix externalized the official native route at the handler
+  layer, but the forwarder re-materializes attempt providers from the route
+  target, which rebuilt the native-passthrough provider and dropped the
+  managed facade. Third-party requests for `gpt-*` models therefore still
+  reached the upstream without credentials (`auth_strategy=none`) and were
+  answered with 401 even though `/v1/models` already listed the router
+  models. The resolved provider now carries an external-managed marker that
+  survives re-materialization, so `/v1/chat/completions` and `/v1/responses`
+  work for official models on 15722.
+
 ## [3.20.4-18] - 2026-12-07
 
 ### Fixed

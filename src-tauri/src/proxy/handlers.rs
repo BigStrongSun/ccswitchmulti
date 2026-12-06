@@ -2799,6 +2799,8 @@ fn externalize_official_native_route_provider(
     let mut external = build_external_codex_official_oauth_provider(provider);
     if let Some(settings) = external.settings_config.as_object_mut() {
         settings.remove("codexNativeAuthPassthrough");
+        // forwarder 会按 route 目标重新物化；带上标记让托管门面穿过物化。
+        settings.insert("codexExternalManagedAuth".to_string(), Value::Bool(true));
     }
     external
 }
