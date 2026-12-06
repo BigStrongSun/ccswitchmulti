@@ -2242,7 +2242,7 @@ fn resolve_external_codex_router_target(
             {
                 continue;
             }
-            return Ok(Some(resolved));
+            return Ok(Some(externalize_official_native_route_provider(resolved)));
         }
         if codex_provider_has_v2_routing(provider) {
             continue;
@@ -2272,13 +2272,13 @@ fn resolve_external_codex_router_target(
                             "Codex router route target provider not found: {target_provider_id}"
                         ))
                     })?;
-                return Ok(Some(
+                return Ok(Some(externalize_official_native_route_provider(
                     super::providers::materialize_codex_routed_provider_from_target(
                         &resolved, &target,
                     ),
-                ));
+                )));
             }
-            return Ok(Some(resolved));
+            return Ok(Some(externalize_official_native_route_provider(resolved)));
         }
     }
     Ok(None)
@@ -2410,7 +2410,14 @@ fn external_openai_api_models_response(
             let provider = resolve_external_provider_source(state, profile)?.ok_or_else(|| {
                 ProxyError::InvalidRequest("External API provider target not found".to_string())
             })?;
-            external_provider_model_entries(&provider, profile)
+            // “Codex router provider”聚合选项也保存为 provider target；Router 的可见模型
+            // 在编译后的 plan 里，不在外壳 settings_config 的 catalog 字段中。若继续走
+            // 普通 provider 列表，/v1/models 会退化成只剩 defaultModel。
+            if is_codex_router_provider(&provider) {
+                external_codex_router_model_entries(state, profile)?
+            } else {
+                external_provider_model_entries(&provider, profile)
+            }
         }
         ExternalOpenAiApiBackendType::CodexRouterRoute => {
             external_codex_router_model_entries(state, profile)?
@@ -2776,6 +2783,24 @@ fn build_external_codex_official_oauth_provider(
     // 保留动态刷新的 modelCatalog、默认模型和其它 provider 设置。Codex adapter 会根据
     // provider_type 注入官方端点与托管 token，无需再用旧静态配置覆盖整份 settings。
     synthetic
+}
+
+/// 对外请求没有 Desktop 原生 bearer；官方 native 透传 route 命中第三方客户端时，
+/// 回退到 CCSM 托管 OAuth 凭据（带自动刷新），与可用性预检和直接 codex-official
+/// target 的行为一致。只影响 External API 解析层，内部 Desktop 路径不变。
+fn externalize_official_native_route_provider(
+    provider: crate::provider::Provider,
+) -> crate::provider::Provider {
+    let targets_official_seed = super::providers::codex_route_target_provider_id(&provider)
+        == Some(crate::database::CODEX_OFFICIAL_PROVIDER_ID);
+    if !targets_official_seed || !super::providers::provider_uses_native_codex_auth(&provider) {
+        return provider;
+    }
+    let mut external = build_external_codex_official_oauth_provider(provider);
+    if let Some(settings) = external.settings_config.as_object_mut() {
+        settings.remove("codexNativeAuthPassthrough");
+    }
+    external
 }
 
 /// 生成 External OpenAI-compatible API 的鉴权错误响应。
@@ -8450,6 +8475,155 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
         assert!(data.iter().all(|model| {
             model.get("id").and_then(|id| id.as_str()) != Some("stale-router-model")
         }));
+    }
+
+    #[test]
+    fn external_models_response_lists_router_models_for_aggregate_provider_target() {
+        let db = Arc::new(Database::memory().expect("memory db"));
+        db.save_provider(
+            "codex",
+            &Provider::with_id(
+                "deepseek-provider".to_string(),
+                "DeepSeek".to_string(),
+                json!({
+                    "base_url": "https://api.deepseek.example/v1",
+                    "auth": { "OPENAI_API_KEY": "secret" },
+                    "modelCatalog": {
+                        "models": [
+                            { "model": "deepseek-v4-flash" },
+                            { "model": "deepseek-v4-pro" }
+                        ]
+                    }
+                }),
+                None,
+            ),
+        )
+        .expect("save target provider");
+        // 聚合 Router 选项的外壳没有 modelCatalog；可见模型只存在于编译后的 plan。
+        db.save_provider(
+            "codex",
+            &Provider::with_id(
+                "codex-router".to_string(),
+                "Codex Router".to_string(),
+                json!({
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "routes": [{
+                            "id": "deepseek",
+                            "label": "DeepSeek",
+                            "targetProviderId": "deepseek-provider",
+                            "modelSelection": { "mode": "all" }
+                        }]
+                    }
+                }),
+                None,
+            ),
+        )
+        .expect("save router");
+        external_openai_api::update_profile(
+            &db,
+            ExternalOpenAiApiProfileUpdate {
+                enabled: true,
+                backend_type: ExternalOpenAiApiBackendType::Provider,
+                app_type: Some("codex".to_string()),
+                provider_id: Some("codex-router".to_string()),
+                route_id: None,
+                default_model: Some("deepseek-v4-flash".to_string()),
+                listen_address: None,
+                listen_port: None,
+            },
+        )
+        .expect("save profile");
+        let profile = external_openai_api::load_profile(&db).expect("load profile");
+        let state = build_state(db);
+
+        let response = external_openai_api_models_response(&state, &profile).expect("models");
+        let ids: Vec<_> = response["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .filter_map(|model| model.get("id").and_then(|id| id.as_str()))
+            .collect();
+
+        assert!(ids.contains(&"deepseek-v4-flash"));
+        assert!(ids.contains(&"deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn external_official_native_route_falls_back_to_managed_oauth() {
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let mut official = Provider::with_id(
+            "codex-official".to_string(),
+            "OpenAI Official".to_string(),
+            json!({
+                "modelCatalog": { "models": [{ "model": "gpt-6.2-sol" }] }
+            }),
+            None,
+        );
+        official.category = Some("official".to_string());
+        db.save_provider("codex", &official).expect("save official");
+        db.save_provider(
+            "codex",
+            &Provider::with_id(
+                "codex-router".to_string(),
+                "Codex Router".to_string(),
+                json!({
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "routes": [{
+                            "id": "official",
+                            "label": "OpenAI Official",
+                            "targetProviderId": "codex-official",
+                            "modelSelection": { "mode": "all" },
+                            "authPolicy": { "source": "native_codex_auth" }
+                        }]
+                    }
+                }),
+                None,
+            ),
+        )
+        .expect("save router");
+        let profile = ExternalOpenAiApiProfile {
+            enabled: true,
+            backend_type: ExternalOpenAiApiBackendType::Provider,
+            app_type: Some("codex".to_string()),
+            provider_id: Some("codex-router".to_string()),
+            route_id: None,
+            default_model: Some("gpt-6.2-sol".to_string()),
+            listen_address: None,
+            listen_port: None,
+            api_key_hash: None,
+            api_key_prefix: None,
+            api_keys: Vec::new(),
+            updated_at: None,
+        };
+        let state = build_state(db);
+
+        let resolved = resolve_external_openai_compatible_provider(
+            &state,
+            &json!({ "model": "gpt-6.2-sol" }),
+            &profile,
+        )
+        .expect("resolve")
+        .expect("official route resolved");
+
+        // 外部客户端没有 Desktop bearer：native 透传标记必须换成托管 OAuth 凭据，
+        // 否则上游会收到无 Authorization 的请求而返回 401。
+        assert_eq!(
+            resolved
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.provider_type.as_deref()),
+            Some("codex_oauth")
+        );
+        assert!(resolved
+            .settings_config
+            .get("codexNativeAuthPassthrough")
+            .is_none());
+        assert_eq!(resolved.settings_config["codexResolvedRouteId"], "official");
+        assert!(resolved.is_codex_oauth());
     }
 
     #[test]

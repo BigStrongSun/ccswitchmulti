@@ -665,7 +665,32 @@ fn normalize_codex_oauth_input_item(item: Value) -> Value {
         object.remove("content");
     }
 
+    // 官方 backend 按 `^[a-zA-Z0-9_.-]+\Z` 校验条目 `name`；第三方会话历史重放到
+    // 官方（换模型、压缩改道）时，MCP `::` 或中文工具名会让整个请求 400。
+    // 非法字符替换为下划线，call_id 仍负责配对，改名不破坏语义。
+    if let Some(Value::String(name)) = object.get("name") {
+        let sanitized = sanitize_codex_oauth_item_name(name);
+        if sanitized.is_empty() {
+            object.remove("name");
+        } else if sanitized != *name {
+            object.insert("name".to_string(), Value::String(sanitized));
+        }
+    }
+
     Value::Object(object)
+}
+
+/// 把 Responses input 条目的 `name` 净化为官方私有 backend 允许的字符集。
+fn sanitize_codex_oauth_item_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Official OpenAI replay can only decrypt its own opaque reasoning payloads.
@@ -2428,6 +2453,50 @@ mod tests {
             normalized["input"][0]["content"],
             json!([{ "type": "input_text", "text": "future payload" }])
         );
+    }
+
+    #[test]
+    fn codex_oauth_responses_normalizer_sanitizes_item_names_for_official_pattern() {
+        // ms33-ar1 现场：deepseek-flash 会话历史被压缩改道重放到官方 backend，
+        // MCP 的 `::` 与中文文件名触发 400 Invalid 'input[299].name'。
+        // 官方按 `^[a-zA-Z0-9_.-]+\Z` 校验 name，非法字符必须替换为下划线。
+        let normalized = normalize_codex_oauth_responses_request(
+            json!({
+                "model": "gpt-6.2-sol",
+                "input": [
+                    {
+                        "type": "function_call",
+                        "name": "mcp__node_repl::js",
+                        "call_id": "c1",
+                        "arguments": "{}"
+                    },
+                    {
+                        "type": "custom_tool_call",
+                        "name": "02-本机实测.md",
+                        "call_id": "c2",
+                        "input": "x"
+                    },
+                    {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "c3",
+                        "arguments": "{}"
+                    }
+                ]
+            }),
+            false,
+        );
+
+        assert_eq!(normalized["input"][0]["name"], "mcp__node_repl__js");
+        assert_eq!(
+            normalized["input"][1]["name"]
+                .as_str()
+                .expect("sanitized name")
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')),
+            true
+        );
+        assert_eq!(normalized["input"][2]["name"], "exec_command");
     }
 
     #[test]

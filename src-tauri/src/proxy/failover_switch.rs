@@ -93,6 +93,19 @@ impl FailoverSwitchManager {
             return Ok(false);
         }
 
+        // 失败转移只在逻辑目标真正变化时才做全量热切换。目标未变却反复重写
+        // live 配置/备份，是 2026-12-06 每请求一次切换、最终拖死运行时的放大器。
+        if let Ok(app) = crate::services::proxy::parse_local_proxy_app(app_type) {
+            if let Ok(Some(current)) =
+                crate::settings::get_effective_current_provider(&self.db, &app)
+            {
+                if current == provider_id {
+                    log::debug!("[Failover] {app_type} 当前目标已是 {provider_id}，跳过重复热切换");
+                    return Ok(false);
+                }
+            }
+        }
+
         log::info!("[FO-001] 切换: {app_type} → {provider_name}");
 
         let mut switched = false;

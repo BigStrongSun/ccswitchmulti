@@ -5,6 +5,35 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-18] - 2026-12-07
+
+### Fixed
+
+- **External Agent API on a MultiRouter**: Selecting the aggregated "Codex
+  router provider" backend listed only `defaultModel` from `/v1/models`
+  because the router shell persists no catalog; the endpoint now compiles the
+  plan and lists every visible model, matching the picker and the request
+  path. Official-route models also sent no credential to third-party clients
+  (native passthrough expects the inbound Desktop bearer), so `/responses`
+  answered 401 and `/chat/completions` answered 403 HTML without the
+  chat-to-responses conversion; external requests hitting the built-in
+  official seed now fall back to the CCSM-managed OAuth credential with
+  auto-refresh.
+- **Cross-Backend History Replay Rejected by the Official Backend**: The
+  private ChatGPT Codex backend validates input item `name` against
+  `^[a-zA-Z0-9_.-]+\Z`. A third-party session whose history carried MCP `::`
+  tool names or Chinese file names failed compaction after a model switch
+  with HTTP 400 `Invalid 'input[299].name'`. Replayed names are now
+  sanitized to the accepted character set.
+- **Proxy Runtime Freeze After Repeated Failover Switches**: External Agent
+  API requests recorded the resolved route leaf as the current provider, so
+  every third-party request looked like a provider change and ran a full
+  failover hot switch (live config + backup + DB rewrite). A burst of eight
+  switches in 22 seconds on 2026-12-06 left the proxy accepting connections
+  but answering nothing. External contexts now record the persistent router
+  identity, and the failover switch skips work when the logical target is
+  already current.
+
 ## [3.20.4-17] - 2026-11-18
 
 ### Fixed

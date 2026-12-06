@@ -222,7 +222,13 @@ impl RequestContext {
             .to_string();
         let session_result = extract_session_id(headers, body, app_type_str);
         let session_id = session_result.session_id.clone();
-        let current_provider_id = provider.id.clone();
+        // 外部 API 解析到的是 route 叶子（codex-multirouter::route::…）；故障转移的
+        // “当前 provider”比较必须用持久身份（父 Router），否则每个第三方请求都会
+        // 误判目标变化并触发一次全量热切换（2026-12-06 运行时卡死的触发源）。
+        let current_provider_id =
+            crate::proxy::providers::codex_route_persistent_provider(&provider)
+                .0
+                .to_string();
 
         log::debug!(
             "[{}] External provider: {}, model: {}, session: {}",
