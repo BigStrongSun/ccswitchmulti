@@ -1,4 +1,16 @@
 {
+  "externalAgentAuth": {
+    "title": "ChatGPT authorization required",
+    "description": "To use GPT models from your ChatGPT subscription through the third-party Agent API, complete managed OAuth browser authorization once in CCSwitchMulti's Authentication Center. Codex Desktop login does not authorize this API; do not copy desktop tokens.",
+    "open": "Go to authentication",
+    "later": "Later"
+  },
+  "externalAgentApi": {
+    "oauthNotice": {
+      "title": "ChatGPT subscription authorization",
+      "description": "To use a ChatGPT subscription through OpenAI Official, including through an aggregated source that routes to it, first complete managed OAuth browser authorization for OpenAI Official in CCSwitchMulti. Signing in to Codex Desktop does not authorize the third-party Agent API; do not manually copy desktop tokens."
+    }
+  },
   "app": {
     "title": "CCSwitchMulti",
     "description": "All-in-One Assistant for Claude Code, Codex & Gemini CLI"

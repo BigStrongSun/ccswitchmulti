@@ -81,6 +81,7 @@ import { AddProviderDialog } from "@/components/providers/AddProviderDialog";
 import { EditProviderDialog } from "@/components/providers/EditProviderDialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { SettingsPage } from "@/components/settings/SettingsPage";
+import { ExternalAgentAuthNotice } from "@/components/ExternalAgentAuthNotice";
 import { OPEN_SETTINGS_TAB_EVENT } from "@/lib/settingsNavigation";
 import { UpdateBadge } from "@/components/UpdateBadge";
 import { CCSWITCHMULTI_REPOSITORY_URL } from "@/config/productLinks";
@@ -2311,6 +2312,13 @@ function App() {
         onSubmit={addProvider}
       />
 
+      <ExternalAgentAuthNotice
+        onOpenAuth={() => {
+          setEditingProvider(null);
+          setSettingsDefaultTab("auth");
+          setCurrentView("settings");
+        }}
+      />
       <Dialog
         open={isCodexMultiRouterEntryChoiceOpen}
         onOpenChange={setIsCodexMultiRouterEntryChoiceOpen}

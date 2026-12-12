@@ -1,4 +1,16 @@
 {
+  "externalAgentAuth": {
+    "title": "需要完成 ChatGPT 授权",
+    "description": "要通过第三方 Agent API 使用 ChatGPT 订阅中的 GPT 模型，请先在 CCSwitchMulti 的认证中心完成一次托管 OAuth 浏览器授权。Codex Desktop 已登录不代表第三方入口已授权，请勿复制桌面令牌。",
+    "open": "前往认证",
+    "later": "稍后"
+  },
+  "externalAgentApi": {
+    "oauthNotice": {
+      "title": "ChatGPT 订阅授权提示",
+      "description": "如果通过 OpenAI Official（包括通过聚合来源路由到它）使用 ChatGPT 订阅，请先在 CCSwitchMulti 的 OpenAI Official 服务来源中完成一次托管 OAuth 浏览器授权。Codex Desktop 已登录不等于第三方 Agent API 已授权；请勿手动复制桌面令牌。"
+    }
+  },
   "app": {
     "title": "CCSwitchMulti",
     "description": "Claude Code / Codex / Gemini CLI 全方位辅助工具"

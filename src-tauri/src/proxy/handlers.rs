@@ -180,7 +180,7 @@ pub async fn handle_raw_openai_passthrough(
     let method = parts.method.clone();
     let uri = parts.uri;
     let headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = req_body
         .collect()
         .await
@@ -201,6 +201,12 @@ pub async fn handle_raw_openai_passthrough(
             Ok(profile) => profile,
             Err(err) => return Ok(external_openai_api_auth_error_response(err)),
         };
+        extensions.insert(super::forwarder::VerifiedExternalAgentRequest {
+            original_model: route_body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
         let provider = match resolve_external_openai_compatible_provider_for_raw(
             &state,
             &route_body,
@@ -1418,7 +1424,7 @@ pub async fn handle_chat_completions(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = req_body
         .collect()
         .await
@@ -1435,6 +1441,9 @@ pub async fn handle_chat_completions(
             Ok(profile) => profile,
             Err(err) => return Ok(external_openai_api_auth_error_response(err)),
         };
+        extensions.insert(super::forwarder::VerifiedExternalAgentRequest {
+            original_model: body.get("model").and_then(Value::as_str).map(str::to_owned),
+        });
         let provider = match resolve_external_openai_compatible_provider(
             &state,
             &body,
@@ -1555,7 +1564,7 @@ pub async fn handle_image_generations(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = req_body
         .collect()
         .await
@@ -1572,6 +1581,9 @@ pub async fn handle_image_generations(
             Ok(profile) => profile,
             Err(err) => return Ok(external_openai_api_auth_error_response(err)),
         };
+        extensions.insert(super::forwarder::VerifiedExternalAgentRequest {
+            original_model: body.get("model").and_then(Value::as_str).map(str::to_owned),
+        });
         let provider = match resolve_external_openai_compatible_provider(
             &state,
             &body,
@@ -2494,6 +2506,24 @@ fn external_provider_model_entries(
             .map(|id| openai_model_entry(&id, "cc-switch")),
     );
     dedup_openai_model_entries(entries)
+        .into_iter()
+        .map(|mut entry| {
+            let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                return entry;
+            };
+            let capabilities =
+                crate::codex_multirouter::compiler::effective_capability_summary(provider, &entry);
+            let defaults = model_entry_with_compiled_capabilities(&id, &entry, capabilities);
+            for (key, value) in defaults.as_object().expect("model entry is an object") {
+                entry
+                    .as_object_mut()
+                    .expect("model entry is an object")
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+            entry
+        })
+        .collect()
 }
 
 /// 从 Codex router route 中提取可展示模型。
@@ -2538,24 +2568,11 @@ fn external_codex_router_model_entries(
                     .is_none_or(|route_id| model.route_id == route_id)
             })
             .map(|model| {
-                let mut source = serde_json::Map::new();
-                source.insert("displayName".to_string(), json!(model.display_name));
-                if let Some(context_window) = model.capability_summary.context_window {
-                    source.insert("contextWindow".to_string(), json!(context_window));
-                }
-                if !model.capability_summary.input_modalities.is_empty() {
-                    source.insert(
-                        "inputModalities".to_string(),
-                        json!(model.capability_summary.input_modalities),
-                    );
-                }
-                if let Some(reasoning) = model.capability_summary.reasoning {
-                    source.insert("reasoning".to_string(), reasoning);
-                }
-                openai_model_entry_with_source(
+                let source = json!({"display_name": model.display_name});
+                model_entry_with_compiled_capabilities(
                     &model.visible_model,
-                    "cc-switch",
-                    &Value::Object(source),
+                    &source,
+                    model.capability_summary,
                 )
             })
             .collect::<Vec<_>>();
@@ -2662,27 +2679,128 @@ fn openai_model_entry(id: &str, owner: &str) -> Value {
     })
 }
 
-/// 根据 catalog/source 对象构造 OpenAI model entry，透传明确的上下文窗口与显示名字段。
+fn model_entry_with_compiled_capabilities(
+    id: &str,
+    source: &Value,
+    capabilities: crate::codex_multirouter::compiler::CodexModelCapabilitySummary,
+) -> Value {
+    let fields = json!({
+        "display_name": extract_model_display_name(source),
+        "context_window": capabilities.context_window,
+        "max_input_tokens": capabilities.max_input_tokens,
+        "max_output_tokens": capabilities.max_output_tokens,
+        "input_modalities": capabilities.input_modalities,
+        "output_modalities": capabilities.output_modalities,
+        "supports_parallel_tool_calls": capabilities.supports_parallel_tool_calls,
+    });
+    openai_model_entry_with_source(id, "cc-switch", &fields)
+}
+
+/// Export declared model metadata without forwarding arbitrary provider configuration.
 fn openai_model_entry_with_source(id: &str, owner: &str, source: &Value) -> Value {
     let mut entry = openai_model_entry(id, owner);
+    let object = entry.as_object_mut().expect("model entry is an object");
     if let Some(display_name) = extract_model_display_name(source) {
-        if let Some(object) = entry.as_object_mut() {
-            object.insert("display_name".to_string(), json!(display_name));
-            object.insert("displayName".to_string(), json!(display_name));
-            object.insert("name".to_string(), json!(display_name));
+        for key in ["display_name", "displayName", "name"] {
+            object.insert(key.to_string(), json!(display_name));
         }
     }
     if let Some(context_window) = extract_model_context_window(source) {
-        if let Some(object) = entry.as_object_mut() {
-            // Codex Desktop 不同版本在 `/v1/models` 的 data[] 分支上读取的字段名不完全一致；
-            // 同时投 snake_case 与 camelCase，避免 renderer 忽略上下文后回退到默认 128k。
-            object.insert("context_window".to_string(), json!(context_window));
-            object.insert("max_context_window".to_string(), json!(context_window));
-            object.insert("contextWindow".to_string(), json!(context_window));
-            object.insert("maxContextWindow".to_string(), json!(context_window));
+        for key in [
+            "context_window",
+            "max_context_window",
+            "contextWindow",
+            "maxContextWindow",
+        ] {
+            object.insert(key.to_string(), json!(context_window));
         }
     }
+    for (key, aliases) in [
+        (
+            "max_input_tokens",
+            &["max_input_tokens", "maxInputTokens"][..],
+        ),
+        (
+            "max_output_tokens",
+            &[
+                "max_output_tokens",
+                "maxOutputTokens",
+                "max_completion_tokens",
+                "maxTokens",
+            ][..],
+        ),
+    ] {
+        if let Some(limit) = aliases
+            .iter()
+            .filter_map(|key| source.get(*key))
+            .find_map(parse_positive_model_u64)
+        {
+            object.insert(key.to_string(), json!(limit));
+        }
+    }
+    for (key, aliases) in [
+        (
+            "input_modalities",
+            &["input_modalities", "inputModalities", "input"][..],
+        ),
+        (
+            "output_modalities",
+            &["output_modalities", "outputModalities", "output"][..],
+        ),
+    ] {
+        let modalities = aliases
+            .iter()
+            .filter_map(|key| source.get(*key))
+            .find_map(parse_model_modalities);
+        let modalities = if key == "input_modalities"
+            && ["text_only", "textOnly"]
+                .iter()
+                .any(|flag| source.get(*flag).and_then(Value::as_bool) == Some(true))
+        {
+            Some(vec!["text".to_string()])
+        } else {
+            modalities.or_else(|| {
+                if key != "input_modalities" {
+                    return None;
+                }
+                ["supports_image", "supportsImage", "vision"]
+                    .iter()
+                    .find_map(|flag| source.get(*flag).and_then(Value::as_bool))
+                    .map(|vision| {
+                        if vision {
+                            vec!["text".to_string(), "image".to_string()]
+                        } else {
+                            vec!["text".to_string()]
+                        }
+                    })
+            })
+        };
+        if let Some(modalities) = modalities {
+            object.insert(key.to_string(), json!(modalities));
+        }
+    }
+    if let Some(flag) = ["supports_parallel_tool_calls", "supportsParallelToolCalls"]
+        .iter()
+        .find_map(|key| source.get(*key).and_then(Value::as_bool))
+    {
+        object.insert("supports_parallel_tool_calls".to_string(), json!(flag));
+    }
     entry
+}
+
+fn parse_model_modalities(value: &Value) -> Option<Vec<String>> {
+    let mut modalities = Vec::new();
+    for modality in value.as_array()?.iter().filter_map(Value::as_str) {
+        let modality = modality.trim().to_ascii_lowercase();
+        if matches!(
+            modality.as_str(),
+            "text" | "image" | "audio" | "video" | "file"
+        ) && !modalities.contains(&modality)
+        {
+            modalities.push(modality);
+        }
+    }
+    (!modalities.is_empty()).then_some(modalities)
 }
 
 /// 从 model catalog 条目读取用户声明的显示名，兼容已有字段命名。
@@ -2721,24 +2839,29 @@ fn parse_positive_model_u64(value: &Value) -> Option<u64> {
     }
 }
 
-/// 按模型 id 去重；对象来源先进入列表，因此能优先保留 context 字段。
+/// Merge complementary metadata for the same exposed id; the first explicit value wins.
 fn dedup_openai_model_entries(entries: Vec<Value>) -> Vec<Value> {
-    let mut seen = std::collections::HashSet::new();
-    let mut deduped = entries
-        .into_iter()
-        .filter(|entry| {
-            let Some(id) = entry.get("id").and_then(|value| value.as_str()) else {
-                return false;
-            };
-            seen.insert(id.to_string())
-        })
-        .collect::<Vec<_>>();
-    deduped.sort_by(|a, b| {
-        let a_id = a.get("id").and_then(|value| value.as_str()).unwrap_or("");
-        let b_id = b.get("id").and_then(|value| value.as_str()).unwrap_or("");
-        a_id.cmp(b_id)
-    });
-    deduped
+    let mut models = std::collections::BTreeMap::<String, Value>::new();
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        match models.entry(id.to_string()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if let (Some(target), Some(extra)) =
+                    (slot.get_mut().as_object_mut(), entry.as_object())
+                {
+                    for (key, value) in extra {
+                        target.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+        }
+    }
+    models.into_values().collect()
 }
 
 /// 从其他 app provider 构造本次请求专用的 OpenAI wire provider。
@@ -3141,6 +3264,9 @@ async fn handle_responses_for_app(
             Ok(profile) => profile,
             Err(err) => return Ok(external_openai_api_auth_error_response(err)),
         };
+        extensions.insert(super::forwarder::VerifiedExternalAgentRequest {
+            original_model: body.get("model").and_then(Value::as_str).map(str::to_owned),
+        });
         let provider = match resolve_external_openai_compatible_provider(
             &state,
             &body,
@@ -5320,7 +5446,9 @@ fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
         ProxyError::ConfigError(_) => "cc_switch_config_error",
         ProxyError::TransformError(_) => "cc_switch_transform_error",
         ProxyError::InvalidRequest(_) => "cc_switch_invalid_request",
-        ProxyError::AuthError(_) => "cc_switch_auth_error",
+        ProxyError::AuthError(_) | ProxyError::ManagedOAuthAccountNotFound(_) => {
+            "cc_switch_auth_error"
+        }
         ProxyError::UpstreamError { .. } => "cc_switch_upstream_error",
         ProxyError::DatabaseError(_) => "cc_switch_database_error",
         ProxyError::Internal(_) => "cc_switch_internal_error",
@@ -8329,7 +8457,11 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
                     "defaultModel": "gpt-5.4-mini",
                     "modelCatalog": {
                         "models": [
-                            { "model": "gpt-5.5", "contextWindow": 272000 },
+                            { "model": "gpt-5.5", "contextWindow": 272000,
+                              "inputModalities": ["text", " IMAGE ", "image", "bogus"],
+                              "outputModalities": ["text"], "maxInputTokens": 200000,
+                              "maxOutputTokens": "32000", "supportsParallelToolCalls": false,
+                              "unknownSecret": "never-export" },
                             { "model": "gpt-5.4" },
                             { "model": "gpt-5.4-mini" },
                             { "model": "gpt-5.3-codex-spark" }
@@ -8386,6 +8518,32 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
                 .and_then(|value| value.as_u64()),
             Some(272_000)
         );
+        assert_eq!(gpt55["input_modalities"], json!(["text", "image"]));
+        assert_eq!(gpt55["output_modalities"], json!(["text"]));
+        assert_eq!(gpt55["max_input_tokens"], json!(200000));
+        assert_eq!(gpt55["max_output_tokens"], json!(32000));
+        assert_eq!(gpt55["supports_parallel_tool_calls"], json!(false));
+        assert!(gpt55.get("unknownSecret").is_none());
+        let unknown = response["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == "gpt-5.4")
+            .unwrap();
+        for field in [
+            "input_modalities",
+            "output_modalities",
+            "max_input_tokens",
+            "max_output_tokens",
+            "context_window",
+        ] {
+            assert!(unknown.get(field).is_none(), "unexpected field: {field}");
+        }
+        assert!(response["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.as_object().unwrap().len() == 1));
     }
 
     #[test]
@@ -8401,7 +8559,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
                     "auth": { "OPENAI_API_KEY": "secret" },
                     "modelCatalog": {
                         "models": [
-                            { "model": "deepseek-v4-flash", "contextWindow": 1000000 },
+                            { "model": "deepseek-v4-flash", "contextWindow": 1000000,
+                              "inputModalities": ["text"], "outputModalities": ["text"],
+                              "maxInputTokens": 900000, "maxOutputTokens": 64000 },
                             { "model": "deepseek-v4-pro", "contextWindow": 262144 }
                         ]
                     }
@@ -8474,6 +8634,11 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
                 .and_then(|value| value.as_u64()),
             Some(262_144)
         );
+        assert_eq!(deepseek["input_modalities"], json!(["text"]));
+        assert_eq!(deepseek["output_modalities"], json!(["text"]));
+        assert_eq!(deepseek["max_input_tokens"], json!(900000));
+        assert_eq!(deepseek["max_output_tokens"], json!(64000));
+        assert!(deepseek_pro.get("max_output_tokens").is_none());
         assert!(data.iter().all(|model| {
             model.get("id").and_then(|id| id.as_str()) != Some("stale-router-model")
         }));

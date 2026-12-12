@@ -5,6 +5,13 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-20] - 2026-12-12
+
+### Added
+
+- **Agent API model capabilities**: `/v1/models` exposes known input/output modalities, context windows, and separate input/output token limits for direct and MultiRouter sources. Existing fields remain compatible; unknown values are omitted.
+- **Managed OAuth guidance**: The Agent API page explains the authorization requirement for ChatGPT subscription models. A verified external GPT request that ultimately fails because OpenAI Official has no managed account can show an authorization prompt in the app.
+
 ## [3.20.4-19] - 2026-12-07
 
 ### Fixed

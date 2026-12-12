@@ -36,8 +36,8 @@ use super::{
     ProxyError,
 };
 use crate::commands::{CodexOAuthState, CopilotAuthState, XaiOAuthState};
-use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 use crate::proxy::providers::codex_oauth_auth::NATIVE_CODEX_ACCOUNT_ID;
+use crate::proxy::providers::codex_oauth_auth::{CodexOAuthError, CodexOAuthManager};
 use crate::proxy::providers::codex_oauth_pool::CodexPoolAttemptOutcome;
 use crate::proxy::providers::copilot_auth::CopilotAuthManager;
 use crate::proxy::providers::xai_oauth_auth::XaiOAuthManager;
@@ -53,9 +53,59 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+#[derive(Debug, thiserror::Error)]
+enum RawCodexCredentialError {
+    #[error("Codex OAuth 认证不可用（无 AppHandle）")]
+    NoAppHandle,
+    #[error("{0}")]
+    OAuth(#[from] CodexOAuthError),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedExternalAgentRequest {
+    pub(crate) original_model: Option<String>,
+}
+
+const EXTERNAL_AGENT_AUTH_REQUIRED_EVENT: &str = "external-agent-auth-required";
+
+fn external_official_missing_account(
+    app_type: &AppType,
+    provider: &Provider,
+    model: Option<&str>,
+    external: bool,
+    error: &ProxyError,
+) -> bool {
+    let official = provider.id == crate::database::CODEX_OFFICIAL_PROVIDER_ID
+        || super::providers::codex_route_target_provider_id(provider)
+            == Some(crate::database::CODEX_OFFICIAL_PROVIDER_ID);
+    matches!(app_type, AppType::Codex)
+        && external
+        && official
+        && model.is_some_and(|m| m.to_ascii_lowercase().starts_with("gpt-"))
+        && matches!(error, ProxyError::ManagedOAuthAccountNotFound(_))
+}
+
+fn notify_external_official_missing_account(
+    app: Option<&tauri::AppHandle>,
+    app_type: &AppType,
+    provider: &Provider,
+    model: Option<&str>,
+    external: bool,
+    error: &ProxyError,
+) {
+    if external_official_missing_account(app_type, provider, model, external, error) {
+        if let Some(app) = app {
+            let _ = app.emit(
+                EXTERNAL_AGENT_AUTH_REQUIRED_EVENT,
+                json!({"provider": "openai-official", "reason": "managed_oauth_missing"}),
+            );
+        }
+    }
+}
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 const CODEX_RESPONSES_LITE_FALLBACK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -376,7 +426,9 @@ fn provider_codex_pool_account(provider: &Provider) -> Option<(&str, u64)> {
 
 fn classify_codex_pool_attempt(error: &ProxyError) -> CodexPoolAttemptOutcome {
     match error {
-        ProxyError::AuthError(_) => CodexPoolAttemptOutcome::Credential { status: None },
+        ProxyError::AuthError(_) | ProxyError::ManagedOAuthAccountNotFound(_) => {
+            CodexPoolAttemptOutcome::Credential { status: None }
+        }
         ProxyError::UpstreamError { status, .. } if matches!(*status, 401 | 403) => {
             CodexPoolAttemptOutcome::Credential {
                 status: Some(*status),
@@ -425,7 +477,7 @@ impl RequestForwarder {
     async fn resolve_raw_codex_oauth_credentials(
         &self,
         provider: &Provider,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String), RawCodexCredentialError> {
         let account_id = provider
             .meta
             .as_ref()
@@ -438,29 +490,29 @@ impl RequestForwarder {
                 Some(account_id) => manager
                     .get_valid_token_and_workspace_for_account(account_id)
                     .await
-                    .map_err(|error| error.to_string()),
+                    .map_err(Into::into),
                 None => manager
                     .get_valid_token_and_workspace()
                     .await
-                    .map_err(|error| error.to_string()),
+                    .map_err(Into::into),
             };
         }
 
         let app_handle = self
             .app_handle
             .as_ref()
-            .ok_or_else(|| "Codex OAuth 认证不可用（无 AppHandle）".to_string())?;
+            .ok_or(RawCodexCredentialError::NoAppHandle)?;
         let codex_state = app_handle.state::<CodexOAuthState>();
         let manager = codex_state.0.read().await;
         match account_id.as_deref() {
             Some(account_id) => manager
                 .get_valid_token_and_workspace_for_account(account_id)
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(Into::into),
             None => manager
                 .get_valid_token_and_workspace()
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(Into::into),
         }
     }
 
@@ -1159,11 +1211,24 @@ impl RequestForwarder {
             s.total_requests = s.total_requests.saturating_add(1);
             s.last_request_at = Some(chrono::Utc::now().to_rfc3339());
         }
+        let verified_external = extensions.get::<VerifiedExternalAgentRequest>().cloned();
         let result = self
             .forward_with_retry_inner(
                 app_type, method, endpoint, body, headers, extensions, providers,
             )
             .await;
+        if let (Err(err), Some(ctx)) = (&result, verified_external.as_ref()) {
+            if let Some(provider) = err.provider.as_ref() {
+                notify_external_official_missing_account(
+                    self.app_handle.as_ref(),
+                    app_type,
+                    provider,
+                    ctx.original_model.as_deref(),
+                    true,
+                    &err.error,
+                );
+            }
+        }
         // 把 guard 注入到 Ok 结果，让它随响应一起流转到 response_processor，
         // 在流式 body 的 future 内才真正 drop。
         // Err 路径：guard 在函数 scope 内随返回值落地时自动 drop。
@@ -1197,11 +1262,24 @@ impl RequestForwarder {
             s.total_requests = s.total_requests.saturating_add(1);
             s.last_request_at = Some(chrono::Utc::now().to_rfc3339());
         }
+        let verified_external = extensions.get::<VerifiedExternalAgentRequest>().cloned();
         let result = self
             .forward_raw_with_retry_inner(
                 app_type, method, endpoint, route_body, raw_body, headers, extensions, providers,
             )
             .await;
+        if let (Err(err), Some(ctx)) = (&result, verified_external.as_ref()) {
+            if let Some(provider) = err.provider.as_ref() {
+                notify_external_official_missing_account(
+                    self.app_handle.as_ref(),
+                    app_type,
+                    provider,
+                    ctx.original_model.as_deref(),
+                    true,
+                    &err.error,
+                );
+            }
+        }
         result.map(|mut fr| {
             fr.connection_guard = Some(guard);
             fr
@@ -3379,10 +3457,12 @@ impl RequestForwarder {
                             );
                         }
                         Err(e) => {
-                            log::error!("[CodexOAuth] 获取 access_token 失败: {e}");
-                            return Err(ProxyError::AuthError(format!(
-                                "Codex OAuth 认证失败: {e}"
-                            )));
+                            let message = format!("Codex OAuth 认证失败: {e}");
+                            return Err(if matches!(e, CodexOAuthError::AccountNotFound(_)) {
+                                ProxyError::ManagedOAuthAccountNotFound(message)
+                            } else {
+                                ProxyError::AuthError(message)
+                            });
                         }
                     }
                 } else {
@@ -4859,9 +4939,16 @@ impl RequestForwarder {
                         codex_oauth_account_id = Some(workspace_id);
                     }
                     Err(err) => {
-                        return Err(ProxyError::AuthError(format!(
-                            "Codex OAuth 认证失败: {err}"
-                        )));
+                        let missing = matches!(
+                            err,
+                            RawCodexCredentialError::OAuth(CodexOAuthError::AccountNotFound(_))
+                        );
+                        let message = format!("Codex OAuth 认证失败: {err}");
+                        return Err(if missing {
+                            ProxyError::ManagedOAuthAccountNotFound(message)
+                        } else {
+                            ProxyError::AuthError(message)
+                        });
                     }
                 }
             }
@@ -5792,14 +5879,16 @@ impl RequestForwarder {
         // route. Retrying another provider would silently move the conversation
         // away from the selected official account and poison its health state.
         if super::providers::is_codex_official_provider(provider)
-            && (matches!(error, ProxyError::AuthError(_))
-                || matches!(
-                    error,
-                    ProxyError::UpstreamError {
-                        status: 401 | 403,
-                        ..
-                    }
-                ))
+            && (matches!(
+                error,
+                ProxyError::AuthError(_) | ProxyError::ManagedOAuthAccountNotFound(_)
+            ) || matches!(
+                error,
+                ProxyError::UpstreamError {
+                    status: 401 | 403,
+                    ..
+                }
+            ))
         {
             return ErrorCategory::NonRetryable;
         }
@@ -5837,7 +5926,9 @@ impl RequestForwarder {
             // Provider 级配置/转换问题：换一个 Provider 可能就能成功
             ProxyError::ConfigError(_) => ErrorCategory::Retryable,
             ProxyError::TransformError(_) => ErrorCategory::Retryable,
-            ProxyError::AuthError(_) => ErrorCategory::Retryable,
+            ProxyError::AuthError(_) | ProxyError::ManagedOAuthAccountNotFound(_) => {
+                ErrorCategory::Retryable
+            }
             ProxyError::StreamIdleTimeout(_) => ErrorCategory::Retryable,
             // 无可用供应商：所有供应商都试过了，无法重试
             ProxyError::NoAvailableProvider => ErrorCategory::NonRetryable,
@@ -5935,7 +6026,7 @@ fn summarize_proxy_error(error: &ProxyError) -> String {
         ProxyError::ConfigError(message) => {
             format!("配置错误: {}", summarize_text_for_log(message, 180))
         }
-        ProxyError::AuthError(message) => {
+        ProxyError::AuthError(message) | ProxyError::ManagedOAuthAccountNotFound(message) => {
             format!("认证失败: {}", summarize_text_for_log(message, 180))
         }
         _ => summarize_text_for_log(&error.to_string(), 180),
@@ -8779,6 +8870,72 @@ mod tests {
     use http::StatusCode;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn external_official_missing_account_is_precisely_scoped() {
+        let mut official = test_provider_with_type(Some("codex_oauth"));
+        official.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.to_string();
+        let missing = ProxyError::ManagedOAuthAccountNotFound("must-not-be-emitted".into());
+        assert!(external_official_missing_account(
+            &AppType::Codex,
+            &official,
+            Some("gpt-6.2-sol"),
+            true,
+            &missing
+        ));
+        assert!(!external_official_missing_account(
+            &AppType::Codex,
+            &official,
+            Some("gpt-6.2-sol"),
+            false,
+            &missing
+        ));
+        assert!(!external_official_missing_account(
+            &AppType::Claude,
+            &official,
+            Some("gpt-6.2-sol"),
+            true,
+            &missing
+        ));
+        assert!(!external_official_missing_account(
+            &AppType::Codex,
+            &official,
+            Some("deepseek-flash"),
+            true,
+            &missing
+        ));
+        assert!(!external_official_missing_account(
+            &AppType::Codex,
+            &official,
+            Some("gpt-6.2-sol"),
+            true,
+            &ProxyError::AuthError("expired".into())
+        ));
+        assert!(!external_official_missing_account(
+            &AppType::Codex,
+            &test_provider_with_type(Some("codex_oauth")),
+            Some("gpt-6.2-sol"),
+            true,
+            &missing
+        ));
+        let mut routed = test_provider_with_type(Some("codex_oauth"));
+        routed.settings_config =
+            json!({"codexResolvedTargetProviderId": crate::database::CODEX_OFFICIAL_PROVIDER_ID});
+        assert!(external_official_missing_account(
+            &AppType::Codex,
+            &routed,
+            Some("gpt-6.2-sol"),
+            true,
+            &missing
+        ));
+        assert_eq!(
+            serde_json::to_string(
+                &json!({"provider":"openai-official","reason":"managed_oauth_missing"})
+            )
+            .unwrap(),
+            "{\"provider\":\"openai-official\",\"reason\":\"managed_oauth_missing\"}"
+        );
+    }
 
     fn test_provider_with_type(provider_type: Option<&str>) -> Provider {
         Provider {

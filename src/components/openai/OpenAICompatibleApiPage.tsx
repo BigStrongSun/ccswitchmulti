@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -61,6 +62,7 @@ function getSavedBackendKey(): string {
 
 /// 第三方 Agent OpenAI-compatible API 顶层工具页。
 export function OpenAICompatibleApiPage() {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<ApiTab>("source");
   const [visibleApiKey, setVisibleApiKey] = useState("");
@@ -373,6 +375,18 @@ export function OpenAICompatibleApiPage() {
                   title="选择对外服务来源"
                   detail="第三方 agent 只看到 OpenAI v1 API；这里选择 CC Switch 内部实际调用哪个模型源。"
                 />
+                <div
+                  className="mt-4 rounded-md border border-blue-500/30 bg-blue-500/5 p-3 text-sm text-muted-foreground"
+                  role="note"
+                  aria-label={t("externalAgentApi.oauthNotice.title")}
+                >
+                  <p className="font-medium text-foreground">
+                    {t("externalAgentApi.oauthNotice.title")}
+                  </p>
+                  <p className="mt-1">
+                    {t("externalAgentApi.oauthNotice.description")}
+                  </p>
+                </div>
                 <div className="mt-4">
                   <ExternalBackendPicker
                     groups={backendGroups}

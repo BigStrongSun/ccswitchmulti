@@ -52,8 +52,14 @@ pub struct CompiledCodexModel {
 pub struct CodexModelCapabilitySummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -604,10 +610,13 @@ fn normalize_api_format(value: &str) -> String {
     }
 }
 
-fn effective_capability_summary(
+pub(crate) fn effective_capability_summary(
     provider: &Provider,
     model_entry: &Value,
 ) -> CodexModelCapabilitySummary {
+    let model = ["upstreamModel", "upstream_model", "model", "id", "slug"]
+        .iter()
+        .find_map(|key| string_field(model_entry, &[*key]));
     let model_context_window = crate::codex_context::explicit_context_window(
         model_entry,
         &["contextWindow", "context_window"],
@@ -626,15 +635,6 @@ fn effective_capability_summary(
     } else if provider_context_window.is_some() {
         (provider_context_window, "provider".to_string())
     } else {
-        let model = ["upstreamModel", "upstream_model", "model", "id"]
-            .iter()
-            .find_map(|key| {
-                model_entry
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-            });
         let max_context_window =
             u64_field(model_entry, &["maxContextWindow", "max_context_window"]);
         model
@@ -650,11 +650,17 @@ fn effective_capability_summary(
     };
     let (input_modalities, input_modalities_source) = value_with_source(
         model_input_modalities(model_entry),
-        string_array_field(
-            &provider.settings_config,
-            &["inputModalities", "input_modalities"],
-        ),
+        model_input_modalities(&provider.settings_config),
     );
+    let (input_modalities, input_modalities_source) = match input_modalities {
+        Some(explicit) => (explicit, input_modalities_source),
+        None => match model.and_then(|id| verified_official_input_modalities(provider, id)) {
+            Some(verified) => (verified, "official_verified".to_string()),
+            None => (Vec::new(), input_modalities_source),
+        },
+    };
+    let (max_input_tokens, max_output_tokens, output_modalities) =
+        effective_output_capabilities(provider, model_entry, model);
     let provider_reasoning = value_field(
         &provider.settings_config,
         &["reasoning", "codexChatReasoning", "codex_chat_reasoning"],
@@ -690,7 +696,10 @@ fn effective_capability_summary(
 
     CodexModelCapabilitySummary {
         context_window,
-        input_modalities: input_modalities.unwrap_or_default(),
+        max_input_tokens,
+        max_output_tokens,
+        input_modalities,
+        output_modalities,
         reasoning: reasoning.map(|value| sanitize_capability_value(&value)),
         codex_cache: codex_cache.map(|value| sanitize_capability_value(&value)),
         supports_parallel_tool_calls: bool_field(
@@ -747,18 +756,127 @@ fn effective_reasoning_summary_metadata(
     (None, None)
 }
 
+/// Only the canonical Codex seed on the verified ChatGPT endpoint can inherit
+/// this observation. A relay with the same model name may have different capabilities.
+pub(crate) fn verified_official_input_modalities(
+    provider: &Provider,
+    model: &str,
+) -> Option<Vec<String>> {
+    (uses_canonical_official_endpoint(provider) && model.trim().eq_ignore_ascii_case("gpt-6.2-sol"))
+        .then(|| vec!["text".to_string(), "image".to_string()])
+}
+
+fn uses_canonical_official_endpoint(provider: &Provider) -> bool {
+    provider.id == crate::database::CODEX_OFFICIAL_PROVIDER_ID
+        && provider_connection_url(provider).is_none_or(|raw| {
+            url::Url::parse(&raw).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("chatgpt.com")
+                    && url.port().is_none()
+                    && url.path().trim_end_matches('/') == "/backend-api/codex"
+            })
+        })
+}
+
+fn effective_output_capabilities(
+    provider: &Provider,
+    model_entry: &Value,
+    model: Option<&str>,
+) -> (Option<u64>, Option<u64>, Vec<String>) {
+    let input_limit_keys = ["maxInputTokens", "max_input_tokens", "inputTokenLimit"];
+    let output_limit_keys = [
+        "maxOutputTokens",
+        "max_output_tokens",
+        "outputTokenLimit",
+        "maxCompletionTokens",
+        "max_completion_tokens",
+        "maxTokens",
+        "max_tokens",
+    ];
+    let modality_keys = ["outputModalities", "output_modalities", "output"];
+    let settings = &provider.settings_config;
+    let limit = |keys: &[&str]| {
+        explicit_token_limit(model_entry, keys).or_else(|| explicit_token_limit(settings, keys))
+    };
+    let mut input = limit(&input_limit_keys);
+    let mut output = limit(&output_limit_keys);
+    let mut modalities = capability_modalities(model_entry, &modality_keys)
+        .or_else(|| capability_modalities(settings, &modality_keys));
+
+    if let Some(id) = model.filter(|_| uses_canonical_official_endpoint(provider)) {
+        let account = (input.is_none() || output.is_none())
+            .then(|| {
+                provider
+                    .meta
+                    .as_ref()?
+                    .codex_official_auth
+                    .as_ref()?
+                    .account_id
+                    .as_deref()
+                    .and_then(|id| (!id.trim().is_empty()).then_some(id))
+            })
+            .flatten()
+            .and_then(|account_id| {
+                crate::services::codex_oauth_models::authenticated_model_limits(account_id)
+                    .into_iter()
+                    .find(|entry| entry.id.eq_ignore_ascii_case(id))
+            });
+        if let Some(account) = account {
+            input = input.or(account.max_input_tokens.filter(|limit| *limit > 0));
+            output = output.or(account.max_output_tokens.filter(|limit| *limit > 0));
+        }
+        if input.is_none() || output.is_none() || modalities.is_none() {
+            if let Some(known) = crate::codex_config::codex_official_models_cache()
+                .into_iter()
+                .flatten()
+                .find(|entry| {
+                    ["slug", "model", "id"].iter().any(|key| {
+                        string_field(entry, &[*key]).is_some_and(|key| key.eq_ignore_ascii_case(id))
+                    })
+                })
+            {
+                input = input.or_else(|| explicit_token_limit(&known, &input_limit_keys));
+                output = output.or_else(|| explicit_token_limit(&known, &output_limit_keys));
+                modalities = modalities.or_else(|| capability_modalities(&known, &modality_keys));
+            }
+        }
+    }
+
+    (input, output, modalities.unwrap_or_default())
+}
+
+fn explicit_token_limit(value: &Value, names: &[&str]) -> Option<u64> {
+    names
+        .iter()
+        .filter_map(|name| value.get(*name))
+        .find_map(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+                .filter(|limit| *limit > 0)
+        })
+}
+
+fn capability_modalities(value: &Value, names: &[&str]) -> Option<Vec<String>> {
+    names
+        .iter()
+        .find_map(|name| string_array_field(value, &[*name]))
+}
+
 fn model_input_modalities(model_entry: &Value) -> Option<Vec<String>> {
-    if let Some(modalities) =
-        string_array_field(model_entry, &["inputModalities", "input_modalities"])
-    {
+    if bool_field(model_entry, &["textOnly", "text_only"]) == Some(true) {
+        return Some(vec!["text".to_string()]);
+    }
+    if let Some(modalities) = capability_modalities(
+        model_entry,
+        &["inputModalities", "input_modalities", "input"],
+    ) {
         return Some(modalities);
     }
     if bool_field(model_entry, &["supportsImage", "supports_image", "vision"]) == Some(true) {
         return Some(vec!["text".to_string(), "image".to_string()]);
     }
-    if bool_field(model_entry, &["textOnly", "text_only"]) == Some(true)
-        || bool_field(model_entry, &["supportsImage", "supports_image", "vision"]) == Some(false)
-    {
+    if bool_field(model_entry, &["supportsImage", "supports_image", "vision"]) == Some(false) {
         return Some(vec!["text".to_string()]);
     }
     None
@@ -1358,7 +1476,10 @@ mod tests {
             json!([{
                 "model": "qwen3.8",
                 "contextWindow": 262144,
+                "max_input_tokens": 240000,
+                "maxOutputTokens": "8192",
                 "inputModalities": ["text", "image"],
+                "output_modalities": ["text"],
                 "reasoning": {
                     "schemaVersion": 2,
                     "supportStatus": "confirmed_supported",
@@ -1385,7 +1506,10 @@ mod tests {
         let summary = &compiled.model_catalog[0].capability_summary;
 
         assert_eq!(summary.context_window, Some(262_144));
+        assert_eq!(summary.max_input_tokens, Some(240_000));
+        assert_eq!(summary.max_output_tokens, Some(8_192));
         assert_eq!(summary.input_modalities, vec!["text", "image"]);
+        assert_eq!(summary.output_modalities, vec!["text"]);
         assert_eq!(
             summary
                 .reasoning
@@ -1419,14 +1543,85 @@ mod tests {
     }
 
     #[test]
+    fn token_limits_and_output_modalities_use_explicit_fields_only() {
+        let mut relay = provider("relay", "Relay", "openai_responses", json!([]));
+        let unknown = effective_capability_summary(
+            &relay,
+            &json!({"model":"gpt-6.2-sol", "contextWindow":500_000,
+                    "maxContextWindow":1_000_000, "supportsImage":true,
+                    "maxInputTokens":0, "maxOutputTokens":"1.5", "outputModalities":[]}),
+        );
+        assert_eq!(unknown.context_window, Some(500_000));
+        assert_eq!(unknown.input_modalities, vec!["text", "image"]);
+        let serialized = serde_json::to_value(unknown).unwrap();
+        for field in ["maxInputTokens", "maxOutputTokens", "outputModalities"] {
+            assert!(serialized.get(field).is_none(), "{field}");
+        }
+
+        relay.settings_config["maxInputTokens"] = json!(120_000);
+        relay.settings_config["max_output_tokens"] = json!(16_000);
+        relay.settings_config["outputModalities"] = json!(["text"]);
+        let summary = effective_capability_summary(
+            &relay,
+            &json!({"model":"example", "maxInputTokens":false, "max_input_tokens":"95000",
+                    "maxOutputTokens": -1, "output_modalities": ["", null]}),
+        );
+        assert_eq!(summary.max_input_tokens, Some(95_000));
+        assert_eq!(summary.max_output_tokens, Some(16_000));
+        assert_eq!(summary.output_modalities, vec!["text"]);
+        for alias in ["max_completion_tokens", "maxTokens"] {
+            let mut row = json!({"model":"example", "input":["text","image"], "output":["audio"]});
+            row[alias] = json!(8_192);
+            let summary = effective_capability_summary(&relay, &row);
+            assert_eq!(summary.max_output_tokens, Some(8_192));
+            assert_eq!(summary.input_modalities, vec!["text", "image"]);
+            assert_eq!(summary.output_modalities, vec!["audio"]);
+        }
+    }
+
+    #[test]
+    fn verified_sol_inputs_do_not_override_explicit_caps_or_apply_to_relays() {
+        let mut official = provider(
+            crate::database::CODEX_OFFICIAL_PROVIDER_ID,
+            "OpenAI Official",
+            "openai_responses",
+            json!([]),
+        );
+        official.settings_config["baseUrl"] = json!("https://chatgpt.com/backend-api/codex");
+        let sol = json!({"model":"gpt-6.2-sol"});
+        let inherited = effective_capability_summary(&official, &sol);
+        assert_eq!(inherited.input_modalities, vec!["text", "image"]);
+        assert_eq!(inherited.input_modalities_source, "official_verified");
+        let restricted = effective_capability_summary(
+            &official,
+            &json!({"model":"gpt-6.2-sol", "textOnly":true, "inputModalities":["text","image"]}),
+        );
+        assert_eq!(restricted.input_modalities, vec!["text"]);
+        assert_eq!(restricted.input_modalities_source, "provider_model");
+        official.settings_config["inputModalities"] = json!(["text"]);
+        assert_eq!(
+            effective_capability_summary(&official, &sol).input_modalities,
+            vec!["text"]
+        );
+        assert!(verified_official_input_modalities(&official, "gpt-6.2-astra").is_none());
+        official.settings_config["baseUrl"] =
+            json!("https://chatgpt.com.example/backend-api/codex");
+        assert!(verified_official_input_modalities(&official, "gpt-6.2-sol").is_none());
+        official.settings_config["baseUrl"] = json!("https://chatgpt.com/backend-api/codex");
+        official.id = "openai-relay".to_string();
+        assert!(verified_official_input_modalities(&official, "gpt-6.2-sol").is_none());
+    }
+
+    #[test]
     fn official_multirouter_context_uses_account_snapshot_before_published_default() {
         let account_id = format!("compiler-context-test-{}", uuid::Uuid::new_v4());
         let mut official = provider(
-            "official",
+            crate::database::CODEX_OFFICIAL_PROVIDER_ID,
             "Official",
             "openai_responses",
             json!([{"model":"gpt-6.1-sol"}]),
         );
+        official.settings_config["baseUrl"] = json!("https://chatgpt.com/backend-api/codex");
         official.category = Some("official".to_string());
         official.meta = Some(ProviderMeta {
             api_format: Some("openai_responses".to_string()),
@@ -1443,8 +1638,8 @@ mod tests {
                 owned_by: None,
                 context_window: Some(600_000),
                 max_context_window: Some(450_000),
-                max_input_tokens: None,
-                max_output_tokens: None,
+                max_input_tokens: Some(400_000),
+                max_output_tokens: Some(32_000),
                 input_modalities: None,
                 output_modalities: None,
                 supports_image: None,
@@ -1456,7 +1651,7 @@ mod tests {
         let compiled = compile(
             &plan(vec![route(
                 "official-route",
-                "official",
+                crate::database::CODEX_OFFICIAL_PROVIDER_ID,
                 CodexModelSelection::All,
             )]),
             [official],
@@ -1464,6 +1659,8 @@ mod tests {
         let summary = &compiled.model_catalog[0].capability_summary;
         assert_eq!(summary.context_window, Some(450_000));
         assert_eq!(summary.context_window_source, "account_directory");
+        assert_eq!(summary.max_input_tokens, Some(400_000));
+        assert_eq!(summary.max_output_tokens, Some(32_000));
     }
 
     #[test]

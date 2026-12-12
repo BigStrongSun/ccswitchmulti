@@ -1,4 +1,16 @@
 {
+  "externalAgentAuth": {
+    "title": "ChatGPT の認証が必要です",
+    "description": "第三者 Agent API で ChatGPT サブスクリプションの GPT モデルを使用するには、先に CCSwitchMulti の認証センターで管理 OAuth のブラウザー認証を完了してください。Codex Desktop へのログインは第三者 API の認証にはなりません。デスクトップのトークンをコピーしないでください。",
+    "open": "認証に進む",
+    "later": "後で"
+  },
+  "externalAgentApi": {
+    "oauthNotice": {
+      "title": "ChatGPT サブスクリプションの認証",
+      "description": "OpenAI Official（そこへルーティングする集約ソースを含む）で ChatGPT サブスクリプションを利用するには、先に CCSwitchMulti の OpenAI Official サービスソースで管理 OAuth のブラウザー認証を完了してください。Codex Desktop へのログインだけでは第三者 Agent API は認証されません。デスクトップのトークンを手動でコピーしないでください。"
+    }
+  },
   "app": {
     "title": "CCSwitchMulti",
     "description": "Claude Code・Codex・Gemini CLI のためのオールインワンアシスタント"
