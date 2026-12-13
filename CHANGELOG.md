@@ -5,6 +5,20 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-23] - 2026-12-14
+
+### Fixed
+
+- **Interleaved assistant text no longer strands a pending tool call**: Codex
+  replays assistant progress text between a `function_call` and its
+  `function_call_output`. The Chat transform flushed at that text, so the next
+  assistant item failed with "missing outputs for <id>" and the request never
+  reached the upstream. The text now folds into the same assistant turn and
+  the later outputs close it.
+- **Calls whose output is genuinely absent get a placeholder result** instead
+  of failing the request; calls whose output still carries a `call_id` but no
+  matching call stay rejected.
+
 ## [3.20.4-22] - 2026-12-14
 
 ### Fixed

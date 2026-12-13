@@ -1290,6 +1290,9 @@ fn instruction_text(value: &Value) -> String {
 /// `append_responses_item_as_chat_message` 不再超过 7 个参数。
 struct PendingChatItems {
     tool_calls: Vec<Value>,
+    /// Assistant commentary text that arrived while tool calls were still
+    /// waiting for their outputs; merged into the same assistant turn on flush.
+    assistant_content: Option<Value>,
     media: Vec<Value>,
     reasoning: Option<String>,
     last_assistant_index: Option<usize>,
@@ -1304,6 +1307,7 @@ fn append_responses_input_as_chat_messages(
 ) -> Result<(), ProxyError> {
     let mut pending = PendingChatItems {
         tool_calls: Vec::new(),
+        assistant_content: None,
         media: Vec::new(),
         reasoning: None,
         last_assistant_index: None,
@@ -1346,6 +1350,7 @@ fn append_responses_input_as_chat_messages(
     flush_pending_tool_calls(
         messages,
         &mut pending.tool_calls,
+        &mut pending.assistant_content,
         &mut pending.media,
         &mut pending.reasoning,
         &mut pending.last_assistant_index,
@@ -1369,8 +1374,78 @@ fn append_responses_input_as_chat_messages(
             }
         }
     }
+    synthesize_missing_tool_outputs(messages);
     validate_chat_tool_history(messages)?;
     Ok(())
+}
+
+/// Insert placeholder tool results for assistant tool calls whose output is
+/// missing from the replayed history.
+///
+/// Codex replays some synthetic calls (the `agent`/`codex_apps_*` family,
+/// heartbeats, cross-thread messages) without a matching result. A Chat-wire
+/// upstream requires every `tool_calls` entry to be answered before the next
+/// non-tool message, so an unanswered call used to fail the whole request with
+/// "missing outputs for <id>". Answer it with an empty placeholder instead;
+/// this keeps the session usable and is what the client effectively observed
+/// (no result was recorded).
+fn synthesize_missing_tool_outputs(messages: &mut Vec<Value>) {
+    let mut repaired = Vec::with_capacity(messages.len());
+    let mut awaiting: Vec<String> = Vec::new();
+
+    for message in messages.drain(..) {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if role != "tool" && !awaiting.is_empty() {
+            for call_id in awaiting.drain(..) {
+                log::warn!(
+                    "[Codex] Tool call {call_id} has no replayed output; inserting an empty placeholder result"
+                );
+                repaired.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": ""
+                }));
+            }
+        }
+        match role {
+            "tool" => {
+                if let Some(call_id) = message.get("tool_call_id").and_then(Value::as_str) {
+                    awaiting.retain(|pending| pending != call_id);
+                }
+            }
+            "assistant" => {
+                if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+                    for tool_call in tool_calls {
+                        if let Some(id) = tool_call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        {
+                            awaiting.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        repaired.push(message);
+    }
+
+    for call_id in awaiting.drain(..) {
+        log::warn!(
+            "[Codex] Tool call {call_id} has no replayed output; inserting an empty placeholder result"
+        );
+        repaired.push(json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": ""
+        }));
+    }
+
+    *messages = repaired;
 }
 
 fn validate_chat_tool_history(messages: &[Value]) -> Result<(), ProxyError> {
@@ -1518,6 +1593,7 @@ fn append_responses_item_as_chat_message(
             flush_pending_tool_calls(
                 messages,
                 &mut pending.tool_calls,
+                &mut pending.assistant_content,
                 &mut pending.media,
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
@@ -1617,6 +1693,7 @@ fn append_responses_item_as_chat_message(
             flush_pending_tool_calls(
                 messages,
                 &mut pending.tool_calls,
+                &mut pending.assistant_content,
                 &mut pending.media,
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
@@ -1694,6 +1771,7 @@ fn append_responses_item_as_chat_message(
             flush_pending_tool_calls(
                 messages,
                 &mut pending.tool_calls,
+                &mut pending.assistant_content,
                 &mut pending.media,
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
@@ -1737,9 +1815,26 @@ fn append_responses_item_as_chat_message(
         }
         Some("message") | None => {
             if item.get("role").is_some() || item.get("content").is_some() {
+                // Codex interleaves assistant progress text between a
+                // function_call and its output. Flushing the pending calls here
+                // would leave them unanswered when the next assistant item
+                // arrives ("missing outputs for <id>"), so fold the text into
+                // the pending batch; the outputs close the turn.
+                if item.get("role").and_then(Value::as_str) == Some("assistant")
+                    && !pending.tool_calls.is_empty()
+                {
+                    let content = responses_content_to_chat_content(
+                        "assistant",
+                        item.get("content").unwrap_or(&Value::Null),
+                        text_only_model,
+                    );
+                    merge_pending_assistant_text(&mut pending.assistant_content, content);
+                    return Ok(());
+                }
                 flush_pending_tool_calls(
                     messages,
                     &mut pending.tool_calls,
+                    &mut pending.assistant_content,
                     &mut pending.media,
                     &mut pending.reasoning,
                     &mut pending.last_assistant_index,
@@ -1760,6 +1855,7 @@ fn append_responses_item_as_chat_message(
             flush_pending_tool_calls(
                 messages,
                 &mut pending.tool_calls,
+                &mut pending.assistant_content,
                 &mut pending.media,
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
@@ -1784,6 +1880,7 @@ fn append_responses_item_as_chat_message(
                 flush_pending_tool_calls(
                     messages,
                     &mut pending.tool_calls,
+                    &mut pending.assistant_content,
                     &mut pending.media,
                     &mut pending.reasoning,
                     &mut pending.last_assistant_index,
@@ -1805,9 +1902,43 @@ fn append_responses_item_as_chat_message(
     Ok(())
 }
 
+/// Flatten assistant content parts to text so two interleaved commentary
+/// messages can merge into one assistant turn without losing the words.
+fn assistant_content_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn merge_pending_assistant_text(pending: &mut Option<Value>, incoming: Value) {
+    let next = assistant_content_text(&incoming);
+    let combined = match pending.take() {
+        Some(previous) => {
+            let previous = assistant_content_text(&previous);
+            if previous.is_empty() {
+                next
+            } else if next.is_empty() {
+                previous
+            } else {
+                format!("{previous}\n{next}")
+            }
+        }
+        None => next,
+    };
+    *pending = Some(Value::String(combined));
+}
+
 fn flush_pending_tool_calls(
     messages: &mut Vec<Value>,
     pending_tool_calls: &mut Vec<Value>,
+    pending_content: &mut Option<Value>,
     pending_media: &mut Vec<Value>,
     pending_reasoning: &mut Option<String>,
     last_assistant_index: &mut Option<usize>,
@@ -1844,7 +1975,7 @@ fn flush_pending_tool_calls(
 
     let mut message = json!({
         "role": "assistant",
-        "content": null,
+        "content": pending_content.take().unwrap_or(Value::Null),
         "tool_calls": std::mem::take(pending_tool_calls)
     });
     attach_pending_reasoning_to_assistant(&mut message, pending_reasoning);
@@ -6218,6 +6349,84 @@ mod tests {
         assert_eq!(messages[0]["role"], "user");
         assert_eq!(messages[0]["content"], "ok");
         assert!(messages[0].get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn responses_request_to_chat_merges_assistant_text_between_call_and_output() {
+        // Field replay order: function_call A, assistant progress text,
+        // function_call B, then outputs B and A. The text must join the same
+        // assistant turn instead of splitting it, otherwise A is left waiting.
+        let input = json!({
+            "model": "qwen3.8",
+            "input": [
+                {"role": "user", "content": "run it"},
+                {"type": "function_call", "call_id": "call_A", "name": "exec_command",
+                 "arguments": "{}"},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "working"}]},
+                {"type": "function_call", "call_id": "call_B", "name": "exec_command",
+                 "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_B", "output": "b"},
+                {"type": "function_call_output", "call_id": "call_A", "output": "a"}
+            ]
+        });
+
+        let result = responses_to_chat_completions(input)
+            .expect("interleaved progress text must not fail the request");
+        let messages = result["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message["tool_calls"].is_array())
+            .expect("assistant batch");
+        assert_eq!(assistant["content"], "working");
+        let ids = assistant["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|call| call["id"].as_str())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"call_A") && ids.contains(&"call_B"));
+        let tool_ids = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| message["tool_call_id"].as_str())
+            .collect::<Vec<_>>();
+        assert!(tool_ids.contains(&"call_A") && tool_ids.contains(&"call_B"));
+    }
+
+    #[test]
+    fn responses_request_to_chat_answers_a_call_whose_output_was_lost() {
+        // Field replay: an assistant tool call with no matching output followed
+        // by another assistant turn used to fail with "missing outputs for
+        // <id>". The transform now answers the call with a placeholder.
+        let input = json!({
+            "model": "qwen3.8",
+            "input": [
+                {"type": "message", "role": "user", "content": "open the page"},
+                {"type": "function_call", "call_id": "call_lost_output",
+                 "name": "codex_apps_open_page", "arguments": "{}"},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+
+        let result = responses_to_chat_completions(input)
+            .expect("a lost output must not fail the whole request");
+        let messages = result["messages"].as_array().unwrap();
+        let placeholder = messages
+            .iter()
+            .find(|message| message["tool_call_id"] == "call_lost_output")
+            .expect("placeholder tool result");
+        assert_eq!(placeholder["role"], "tool");
+        let assistant = messages
+            .iter()
+            .position(|message| message["tool_calls"].is_array())
+            .unwrap();
+        let answered = messages
+            .iter()
+            .position(|message| message["tool_call_id"] == "call_lost_output")
+            .unwrap();
+        assert!(answered > assistant, "placeholder must follow its call");
     }
 
     #[test]
