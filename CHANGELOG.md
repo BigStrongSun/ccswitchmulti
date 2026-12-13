@@ -5,6 +5,19 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-22] - 2026-12-14
+
+### Fixed
+
+- **Call-id-less tool outputs no longer abort the Chat transform**: a replayed
+  `function_call_output` whose `call_id` was lost used to fail closed with
+  HTTP 422 "tool output history is incomplete", and field sessions kept
+  hitting it after switching from an official GPT thread to a Chat-wire
+  provider. The transform now pairs such an output with the adjacent assistant
+  tool call when that is unambiguous and otherwise projects it as a user
+  message, keeping the session usable. Outputs that still carry a call_id but
+  have no matching call remain rejected before the upstream.
+
 ## [3.20.4-21] - 2026-12-13
 
 ### Fixed

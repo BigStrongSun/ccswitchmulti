@@ -1535,13 +1535,17 @@ fn append_responses_item_as_chat_message(
             // automation_update, etc.) have no preceding function_call and no
             // call_id. Projecting them as role=tool messages missing
             // tool_call_id permanently poisons the whole history of third-party
-            // Chat routes (#98): project them as a plain user message and keep
-            // the full output content. A result whose call_id was lost in
-            // replay pairs with the assistant batch just flushed when that is
-            // unambiguous; a true orphan in another namespace still fails
-            // closed below, because silently mispairing it would corrupt the
-            // tool history the upstream validates.
-            if call_id.is_empty() && synthetic_codex_app {
+            // Chat routes (#98), so they become plain user messages. A result
+            // whose call_id was lost in replay first pairs with the assistant
+            // batch just flushed when that is unambiguous; every other
+            // call-id-less output degrades the same way instead of failing the
+            // whole request (field history shows the strict rule rejecting
+            // otherwise usable sessions).
+            if call_id.is_empty() {
+                let namespace = item.get("namespace").and_then(Value::as_str).unwrap_or("");
+                log::warn!(
+                    "[Codex] Tool output replayed without call_id (type=function_call_output, namespace={namespace:?}); projecting it as a user message"
+                );
                 let output = match item.get("output") {
                     Some(Value::String(s)) => canonicalize_json_string_if_parseable(s),
                     Some(v) => canonical_json_string(v),
@@ -6194,7 +6198,10 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_to_chat_still_rejects_non_codex_app_orphan_tool_outputs_without_call_id() {
+    fn responses_request_to_chat_degrades_non_codex_app_orphan_tool_outputs_without_call_id() {
+        // Field history showed the strict fail-closed rule rejecting sessions
+        // whose replayed output simply lost its call_id; the transform now
+        // degrades such an orphan to a user message instead of failing.
         let input = json!({
             "model": "deepseek-v4-flash",
             "input": [{
@@ -6204,11 +6211,13 @@ mod tests {
             }]
         });
 
-        let error = responses_to_chat_completions(input)
-            .expect_err("a non-codex_app orphan tool output must stay fail closed");
-        assert!(error
-            .to_string()
-            .contains("tool output history is incomplete"));
+        let result = responses_to_chat_completions(input)
+            .expect("an orphan tool output must not fail the whole request");
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "ok");
+        assert!(messages[0].get("tool_call_id").is_none());
     }
 
     #[test]
