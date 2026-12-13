@@ -5,6 +5,22 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-21] - 2026-12-13
+
+### Fixed
+
+- **Replayed tool_search history no longer breaks third-party routes**:
+  `tool_search` is a ChatGPT-backend private extension. After a session used
+  the official route, switching to a third-party provider replayed the search
+  events and failed: native Responses gateways (e.g. local vLLM) answered
+  HTTP 400 on `tool_search_call` items, and the Chat transform rejected a
+  `tool_search_output` whose `call_id` was lost in replay with HTTP 422
+  "tool output history is incomplete". Native passthrough now drops the
+  private declaration and search items for non-official gateways (xAI keeps
+  its own sanitizer), and the Chat transform pairs an id-less search result
+  with the adjacent assistant tool call or degrades it to a user message.
+  Orphan `function_call_output` items without a call_id still fail closed.
+
 ## [3.20.4-20] - 2026-12-12
 
 ### Added

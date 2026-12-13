@@ -87,6 +87,34 @@ pub(crate) fn namespace_restore_map(request_body: &Value) -> HashMap<String, Nam
     map
 }
 
+/// `tool_search` is a ChatGPT-backend private extension: the bare
+/// `{"type":"tool_search"}` declaration and the `tool_search_call` /
+/// `tool_search_output` history items are rejected outright by strict
+/// third-party Responses gateways (e.g. local vLLM answers HTTP 400
+/// "input items of type 'tool_search_call' are not supported") once a session
+/// that used the official route replays them. Drop the private carrier; the
+/// tools a search loaded are re-declared in `tools` by Codex itself, so no
+/// capability is lost. Deterministic and idempotent.
+pub(crate) fn strip_tool_search_extensions(body: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        tools.retain(|tool| tool.get("type").and_then(Value::as_str) != Some("tool_search"));
+        changed |= tools.len() != before;
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        let before = input.len();
+        input.retain(|item| {
+            !matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("tool_search_call") | Some("tool_search_output")
+            )
+        });
+        changed |= input.len() != before;
+    }
+    changed
+}
+
 /// Flatten Codex `namespace` tool declarations in a native Responses request
 /// body into top-level `function` tools, rewrite namespace-qualified calls in
 /// the `input` history, and neutralize a `namespace` `tool_choice`.
@@ -486,6 +514,37 @@ mod tests {
             .find(|t| t["name"] == "mcp__files____read")
             .unwrap();
         assert_eq!(read["description"], "read a file");
+    }
+
+    #[test]
+    fn strip_tool_search_extensions_removes_declaration_and_items() {
+        let mut body = json!({
+            "tools": [
+                { "type": "function", "name": "plain_tool", "parameters": {} },
+                { "type": "tool_search" }
+            ],
+            "input": [
+                { "type": "message", "role": "user", "content": "hi" },
+                { "type": "tool_search_call", "call_id": "s1", "arguments": {"query": "mail"} },
+                { "type": "tool_search_output", "call_id": "s1", "tools": [] },
+                { "type": "function_call", "name": "plain_tool", "call_id": "c1", "arguments": "{}" }
+            ]
+        });
+
+        assert!(strip_tool_search_extensions(&mut body));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+        // Idempotent: a second pass reports no change.
+        assert!(!strip_tool_search_extensions(&mut body));
+    }
+
+    #[test]
+    fn strip_tool_search_extensions_is_noop_without_the_extension() {
+        let mut body = json!({
+            "tools": [{ "type": "function", "name": "plain_tool", "parameters": {} }],
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        assert!(!strip_tool_search_extensions(&mut body));
     }
 
     #[test]

@@ -3139,6 +3139,26 @@ impl RequestForwarder {
             );
         }
 
+        // The official ChatGPT backend owns the `tool_search` private extension;
+        // every other native Responses gateway receives the standard wire only.
+        // xAI keeps its own sanitizer (whose tool whitelist already drops the
+        // declaration), so this pass covers the remaining third-party gateways
+        // (e.g. local vLLM) that answer 400 on replayed search items.
+        if matches!(app_type, AppType::Codex)
+            && !codex_responses_to_chat
+            && !codex_responses_to_anthropic
+            && !super::providers::provider_needs_responses_namespace_flatten(provider)
+            && !super::providers::is_codex_official_provider(provider)
+            && super::providers::transform_codex_responses_namespace::strip_tool_search_extensions(
+                &mut request_body,
+            )
+        {
+            log::debug!(
+                "[Codex] Stripped tool_search extensions for native Responses upstream (provider={})",
+                provider.id
+            );
+        }
+
         if matches!(app_type, AppType::Codex | AppType::GrokBuild) {
             self.apply_media_prevention(&mut request_body, provider);
         }

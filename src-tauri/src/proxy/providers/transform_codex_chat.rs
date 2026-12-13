@@ -1444,6 +1444,25 @@ fn validate_chat_tool_history(messages: &[Value]) -> Result<(), ProxyError> {
     Ok(())
 }
 
+/// Pair an output item that lost its call_id with the assistant batch that was
+/// just flushed. Codex replays a call and its result adjacently, so a single
+/// freshly flushed tool call is the only unambiguous partner; anything else
+/// (no assistant tail, parallel calls awaiting outputs) returns `None` and the
+/// caller degrades the item instead of guessing.
+fn adopt_adjacent_chat_tool_call_id(messages: &[Value]) -> Option<String> {
+    let assistant = messages.last().and_then(Value::as_object)?;
+    if assistant.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let [only] = assistant.get("tool_calls")?.as_array()?.as_slice() else {
+        return None;
+    };
+    only.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn append_responses_item_as_chat_message(
     item: &Value,
     messages: &mut Vec<Value>,
@@ -1475,6 +1494,18 @@ fn append_responses_item_as_chat_message(
                 .push(responses_custom_tool_call_to_chat_tool_call(item));
         }
         Some("tool_search_call") => {
+            if item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                // A search event replayed without any identity is client-side
+                // plumbing; the tools it loaded are registered separately, so
+                // drop the item instead of emitting a dangling tool call.
+                return Ok(());
+            }
             append_unique_pending_reasoning(
                 &mut pending.reasoning,
                 responses_item_reasoning_text(item),
@@ -1491,18 +1522,26 @@ fn append_responses_item_as_chat_message(
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
             );
-            let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let synthetic_codex_app = raw_call_id.is_empty()
+                && item.get("namespace").and_then(Value::as_str) == Some("codex_app");
+            let call_id: String = if raw_call_id.is_empty() && !synthetic_codex_app {
+                adopt_adjacent_chat_tool_call_id(messages).unwrap_or_default()
+            } else {
+                raw_call_id.to_string()
+            };
             // Codex App injected standalone synthetic events (cross-thread
             // messages from send_message_to_thread, heartbeats from
             // automation_update, etc.) have no preceding function_call and no
             // call_id. Projecting them as role=tool messages missing
             // tool_call_id permanently poisons the whole history of third-party
             // Chat routes (#98): project them as a plain user message and keep
-            // the full output content. Tool results without a call_id in other
-            // namespaces still fail closed as before.
-            if call_id.is_empty()
-                && item.get("namespace").and_then(Value::as_str) == Some("codex_app")
-            {
+            // the full output content. A result whose call_id was lost in
+            // replay pairs with the assistant batch just flushed when that is
+            // unambiguous; a true orphan in another namespace still fails
+            // closed below, because silently mispairing it would corrupt the
+            // tool history the upstream validates.
+            if call_id.is_empty() && synthetic_codex_app {
                 let output = match item.get("output") {
                     Some(Value::String(s)) => canonicalize_json_string_if_parseable(s),
                     Some(v) => canonical_json_string(v),
@@ -1550,7 +1589,7 @@ fn append_responses_item_as_chat_message(
                 {
                     queue_chat_tool_output_media(
                         &mut pending.media,
-                        call_id,
+                        &call_id,
                         media_plan.media_parts,
                     );
                     media_plan.tool_content
@@ -1578,7 +1617,23 @@ fn append_responses_item_as_chat_message(
                 &mut pending.reasoning,
                 &mut pending.last_assistant_index,
             );
-            let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let call_id: String = if raw_call_id.is_empty() {
+                adopt_adjacent_chat_tool_call_id(messages).unwrap_or_default()
+            } else {
+                raw_call_id.to_string()
+            };
+            if call_id.is_empty() {
+                // Codex replays some search results without a call_id; the
+                // loaded tools are already registered from the same input, so
+                // keep the event visible as a user message instead of pushing
+                // a role=tool message that can never pair.
+                messages.push(json!({
+                    "role": "user",
+                    "content": canonical_json_string(item)
+                }));
+                return Ok(());
+            }
             let mut transformed_item = item.clone();
             let replacement_text = if text_only_model {
                 TOOL_RESULT_MEDIA_OMITTED_MARKER
@@ -1604,7 +1659,7 @@ fn append_responses_item_as_chat_message(
                 .unwrap_or(0);
             let output = if replaced > 0 {
                 if !text_only_model {
-                    queue_chat_tool_output_media(&mut pending.media, call_id, media_parts);
+                    queue_chat_tool_output_media(&mut pending.media, &call_id, media_parts);
                 }
                 canonical_json_string(&transformed_item)
             } else {
@@ -4012,6 +4067,58 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mcp__codex_apps__gmail"));
+    }
+
+    #[test]
+    fn responses_request_to_chat_pairs_tool_search_output_that_lost_its_call_id() {
+        // Codex replays some search results without a call_id; the adjacent
+        // single-call assistant batch is the only unambiguous partner.
+        let input = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "tool_search"}],
+            "input": [
+                {"type": "tool_search_call", "call_id": "call_ts_1", "status": "completed",
+                 "arguments": {"query": "gmail"}},
+                {"type": "tool_search_output", "status": "completed",
+                 "tools": [{"type": "function", "name": "read_mail", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": "ok"}
+            ]
+        });
+
+        let result = responses_to_chat_completions(input).unwrap();
+        assert_eq!(result["messages"][1]["role"], "tool");
+        assert_eq!(result["messages"][1]["tool_call_id"], "call_ts_1");
+    }
+
+    #[test]
+    fn responses_request_to_chat_degrades_unpaired_identityless_tool_search_output() {
+        // Neither replayed item carries an id: the call is dropped as plumbing
+        // and the output becomes a user message, so the history still validates.
+        let input = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "tool_search"}],
+            "input": [
+                {"type": "tool_search_call", "status": "completed", "arguments": {"query": "gmail"}},
+                {"type": "tool_search_output", "status": "completed",
+                 "tools": [{"type": "function", "name": "read_mail", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": "ok"}
+            ]
+        });
+
+        let result = responses_to_chat_completions(input).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        let roles = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert!(
+            !roles.contains(&"tool"),
+            "identity-less search result must not dangle"
+        );
+        assert!(messages.iter().any(|message| message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("read_mail"))));
     }
 
     #[test]
