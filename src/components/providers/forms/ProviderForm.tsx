@@ -843,6 +843,7 @@ function ProviderFormFull({
   const initialCodexProtocolSettings = readCodexProtocolSettings(
     initialData?.meta,
     initialCodexApiFormat,
+    codexBaseUrl,
   );
   const [codexProtocolMode, setCodexProtocolMode] = useState<CodexProtocolMode>(
     initialCodexProtocolSettings.protocolMode,
@@ -868,6 +869,7 @@ function ProviderFormFull({
     const loaded = readCodexProtocolSettings(
       initialData?.meta,
       initialCodexApiFormat,
+      codexBaseUrl,
     );
     setCodexProtocolMode(loaded.protocolMode);
     setCodexProtocolOverrides({

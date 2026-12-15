@@ -1705,6 +1705,29 @@ pub(crate) fn resolve_codex_request_compatibility(
         }
     }
 
+    // DeepSeek's Responses thinking mode rejects reasoning items that carry
+    // only official `summary` / `encrypted_content` with HTTP 400
+    // ("The `reasoning_text` in the thinking mode must be passed back to the
+    // API"). The endpoint default already normalizes this, but a manual
+    // protocol snapshot (the UI defaults to `native_only`) must not bypass it.
+    if transport == TransportKind::OpenAiResponses
+        && provider_codex_base_url(provider)
+            .as_deref()
+            .and_then(|base_url| url::Url::parse(base_url).ok())
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+            })
+            .unwrap_or(false)
+        && compatibility.history_replay != HistoryReplay::ResponsesReasoningTextContent
+    {
+        log::info!(
+            "DeepSeek Responses requires reasoning_text replay; overriding manual history_replay={:?}",
+            compatibility.history_replay
+        );
+        compatibility.history_replay = HistoryReplay::ResponsesReasoningTextContent;
+    }
+
     compatibility
 }
 
@@ -9442,6 +9465,52 @@ wire_api = "responses"
         assert_eq!(
             compatibility.history_replay,
             crate::protocol_compatibility::HistoryReplay::Omit
+        );
+    }
+
+    #[test]
+    fn manual_deepseek_responses_history_replay_cannot_keep_native_only() {
+        let db = Database::memory().expect("memory database");
+        let mut provider = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "manual-secret"},
+            "config": "model = \"deepseek-flash\"\nbase_url = \"https://api.deepseek.com/v1\"\nwire_api = \"responses\"\n"
+        }));
+        provider.meta = Some(ProviderMeta {
+            codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+            codex_history_replay: Some("native_only".to_string()),
+            ..ProviderMeta::default()
+        });
+
+        let compatibility = resolve_codex_request_compatibility(
+            &provider,
+            "deepseek-flash",
+            "deepseek-flash",
+            TransportKind::OpenAiResponses,
+            &db,
+            100,
+        );
+        assert_eq!(
+            compatibility.history_replay,
+            crate::protocol_compatibility::HistoryReplay::ResponsesReasoningTextContent
+        );
+
+        // A manual non-DeepSeek Responses route keeps its explicit setting.
+        let mut other = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "manual-secret"},
+            "config": "model = \"k3\"\nbase_url = \"https://strict-relay.example/v1\"\nwire_api = \"responses\"\n"
+        }));
+        other.meta = provider.meta.clone();
+        let other_compatibility = resolve_codex_request_compatibility(
+            &other,
+            "k3",
+            "k3",
+            TransportKind::OpenAiResponses,
+            &db,
+            100,
+        );
+        assert_eq!(
+            other_compatibility.history_replay,
+            crate::protocol_compatibility::HistoryReplay::NativeOnly
         );
     }
 

@@ -5,6 +5,20 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-26] - 2026-12-16
+
+### Fixed
+
+- **DeepSeek Responses no longer rejects replayed reasoning without
+  `reasoning_text`**: DeepSeek's thinking mode requires readable reasoning
+  content on history items and answers HTTP 400 "The `reasoning_text` in the
+  thinking mode must be passed back to the API" when Codex history carries only
+  `summary` / `encrypted_content`. A manual Codex protocol snapshot set to
+  `native_only` (the UI default) bypassed the existing DeepSeek normalization.
+  The proxy now forces `responses_reasoning_text_content` replay for
+  `api.deepseek.com` Responses routes, and the manual protocol UI defaults
+  DeepSeek to the same mode.
+
 ## [3.20.4-25] - 2026-12-15
 
 ### Fixed

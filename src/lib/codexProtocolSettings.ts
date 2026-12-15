@@ -33,6 +33,7 @@ export type CodexProtocolSettingState = Omit<
 export function readCodexProtocolSettings(
   meta: ProviderMeta | undefined,
   apiFormat: CodexApiFormat,
+  baseUrl?: string,
 ): CodexProtocolSettingState {
   const reasoningProjection = ["raw_reasoning_text", "none"].includes(
     meta?.codexReasoningProjection ?? "",
@@ -44,13 +45,25 @@ export function readCodexProtocolSettings(
   )
     ? (meta?.codexToolSchemaDialect as CodexToolSchemaDialect)
     : "openai";
-  const responsesHistory = [
-    "native_only",
-    "responses_reasoning_text_content",
-    "omit",
-  ].includes(meta?.codexHistoryReplay ?? "")
-    ? (meta?.codexHistoryReplay as CodexHistoryReplay)
-    : "native_only";
+  // DeepSeek's Responses thinking mode rejects replayed reasoning items that
+  // carry no `reasoning_text` (summary/encrypted only). Default manual
+  // Responses settings to the normalizing replay for that endpoint instead of
+  // the generic `native_only` default.
+  const deepSeekEndpoint = (() => {
+    if (!baseUrl) return false;
+    try {
+      return new URL(baseUrl).hostname.toLowerCase() === "api.deepseek.com";
+    } catch {
+      return false;
+    }
+  })();
+  const responsesHistory = deepSeekEndpoint
+    ? "responses_reasoning_text_content"
+    : ["native_only", "responses_reasoning_text_content", "omit"].includes(
+          meta?.codexHistoryReplay ?? "",
+        )
+      ? (meta?.codexHistoryReplay as CodexHistoryReplay)
+      : "native_only";
 
   return {
     protocolMode: meta?.codexProtocolMode === "manual" ? "manual" : "auto",

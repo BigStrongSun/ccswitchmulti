@@ -216,4 +216,34 @@ describe("Codex protocol settings", () => {
       historyReplay: "native_only",
     });
   });
+
+  it("defaults DeepSeek Responses history replay to reasoning_text content", () => {
+    expect(
+      readCodexProtocolSettings(
+        {
+          codexProtocolMode: "manual",
+          codexHistoryReplay: "native_only",
+        },
+        "openai_responses",
+        "https://api.deepseek.com/v1",
+      ).historyReplay,
+    ).toBe("responses_reasoning_text_content");
+
+    expect(
+      readCodexProtocolSettings(
+        undefined,
+        "openai_responses",
+        "https://api.deepseek.com",
+      ).historyReplay,
+    ).toBe("responses_reasoning_text_content");
+
+    // Non-DeepSeek endpoints keep the conservative default.
+    expect(
+      readCodexProtocolSettings(
+        undefined,
+        "openai_responses",
+        "https://strict-relay.example/v1",
+      ).historyReplay,
+    ).toBe("native_only");
+  });
 });
