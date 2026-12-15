@@ -6683,7 +6683,7 @@ fn prepare_codex_config_text_with_model_catalog_impl(
             settings,
             provider_context,
         )?;
-        Ok(config_text)
+        install_codex_managed_history_proxy_aliases(&config_text)
     } else {
         restore_codex_models_cache_if_cc_switch_owned()?;
         prune_stale_codex_managed_agent_files(&get_codex_agents_dir(), &HashSet::new())?;
@@ -6698,13 +6698,14 @@ fn prepare_codex_config_text_with_model_catalog_impl(
             &config_text,
             profile == CodexCatalogToolProfile::Anthropic,
         )?;
-        project_codex_subagent_v2_parent_instructions(
+        let config_text = project_codex_subagent_v2_parent_instructions(
             settings,
             &config_text,
             &[],
             codex_subagent_version(settings),
             provider_context,
-        )
+        )?;
+        install_codex_managed_history_proxy_aliases(&config_text)
     }
 }
 
@@ -7350,6 +7351,77 @@ pub(crate) fn install_codex_custom_history_proxy_alias(
     Ok(())
 }
 
+/// Keep legacy managed Codex provider ids resolvable when the active route
+/// changes. Codex validates a thread's persisted `model_provider` against the
+/// live `config.toml` before sending; a thread created while MultiRouter
+/// (`codex_model_router_v2`) or the official proxy (`cc-switch-official`) was
+/// active keeps that id, so removing the table would make it unresumable
+/// ("provider is no longer configured"). Every managed id gets a local proxy
+/// alias cloned from the active provider table (and never replaces a user's
+/// own provider table).
+fn install_codex_managed_history_proxy_aliases(config_text: &str) -> Result<String, AppError> {
+    const MANAGED_PROVIDER_IDS: &[&str] = &[
+        CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
+        CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+        CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID,
+    ];
+    let mut doc = config_text
+        .parse::<DocumentMut>()
+        .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
+    let Some(active_id) = active_codex_model_provider_id(&doc) else {
+        return Ok(config_text.to_string());
+    };
+    if !MANAGED_PROVIDER_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(&active_id))
+    {
+        return Ok(config_text.to_string());
+    }
+    let Some(source_item) = doc
+        .get("model_providers")
+        .and_then(Item::as_table_like)
+        .and_then(|providers| providers.get(&active_id))
+        .cloned()
+    else {
+        return Ok(config_text.to_string());
+    };
+    if !source_item.is_table() && !source_item.is_inline_table() {
+        return Ok(config_text.to_string());
+    }
+    if doc.get("model_providers").is_none() {
+        doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let Some(providers) = doc["model_providers"].as_table_mut() else {
+        return Ok(config_text.to_string());
+    };
+    for alias_id in MANAGED_PROVIDER_IDS {
+        if alias_id.eq_ignore_ascii_case(&active_id) {
+            continue;
+        }
+        let replaceable = match providers.get(alias_id) {
+            None => true,
+            Some(existing) => {
+                codex_provider_table_has_custom_history_alias_marker(existing)
+                    || codex_provider_table_has_takeover_artifact(existing)
+            }
+        };
+        if !replaceable {
+            continue;
+        }
+        let mut alias = source_item.clone();
+        if let Some(inline) = alias.as_inline_table() {
+            let mut table = toml_edit::Table::new();
+            for (key, value) in inline.iter() {
+                table[key] = toml_edit::Item::Value(value.clone());
+            }
+            alias = toml_edit::Item::Table(table);
+        }
+        mark_codex_custom_history_proxy_alias(&mut alias)?;
+        providers.insert(alias_id, alias);
+    }
+    Ok(doc.to_string())
+}
+
 fn remove_codex_custom_history_proxy_alias(doc: &mut DocumentMut) {
     let should_remove_container = doc
         .get_mut("model_providers")
@@ -7547,7 +7619,7 @@ pub(crate) fn merge_codex_provider_config_texts(
     }
 
     if live_config_text.trim().is_empty() {
-        return Ok(provider_config_text);
+        return install_codex_managed_history_proxy_aliases(&provider_config_text);
     }
 
     let mut live_doc = live_config_text
@@ -7610,7 +7682,8 @@ pub(crate) fn merge_codex_provider_config_texts(
         }
     }
 
-    Ok(live_doc.to_string())
+    let merged = live_doc.to_string();
+    install_codex_managed_history_proxy_aliases(&merged)
 }
 
 /// 读取当前 live 配置，并把 provider 配置叠加进去。
@@ -18338,5 +18411,108 @@ wire_api = "responses"
             std::fs::read(&backup_path).expect("restored backup"),
             b"old-backup"
         );
+    }
+
+    #[test]
+    fn managed_history_aliases_keep_old_thread_providers_resolvable() {
+        let config = r#"model_provider = "cc-switch-official"
+[model_providers.cc-switch-official]
+name = "OpenAI"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#;
+        let out = install_codex_managed_history_proxy_aliases(config).expect("aliases");
+        let doc = out.parse::<DocumentMut>().expect("valid toml");
+        let providers = doc["model_providers"].as_table().expect("providers");
+        for alias_id in [
+            CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
+            CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+        ] {
+            let alias = providers
+                .get(alias_id)
+                .expect("managed history alias table")
+                .as_table()
+                .expect("alias table");
+            assert_eq!(
+                alias.get("base_url").and_then(Item::as_str),
+                Some("http://127.0.0.1:15721/v1")
+            );
+            assert!(codex_provider_table_has_custom_history_alias_marker(
+                providers.get(alias_id).expect("alias")
+            ));
+        }
+        // The active provider table is never rewritten into an alias.
+        assert!(!codex_provider_table_has_custom_history_alias_marker(
+            providers
+                .get(CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID)
+                .expect("active")
+        ));
+    }
+
+    #[test]
+    fn managed_history_aliases_never_replace_a_user_owned_provider() {
+        let config = r#"model_provider = "cc-switch-official"
+[model_providers.cc-switch-official]
+name = "OpenAI"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+
+[model_providers.custom]
+name = "My remote provider"
+base_url = "https://remote.example/v1"
+wire_api = "responses"
+"#;
+        let out = install_codex_managed_history_proxy_aliases(config).expect("aliases");
+        let doc = out.parse::<DocumentMut>().expect("valid toml");
+        let providers = doc["model_providers"].as_table().expect("providers");
+        assert_eq!(
+            providers["custom"]["base_url"].as_str(),
+            Some("https://remote.example/v1")
+        );
+        assert!(!codex_provider_table_has_custom_history_alias_marker(
+            providers.get("custom").expect("custom")
+        ));
+        // The router id has no user-owned table, so the alias is installed.
+        assert!(providers.contains_key(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID));
+    }
+
+    #[test]
+    fn merging_official_route_keeps_legacy_router_thread_resolvable() {
+        let live = r#"model_provider = "codex_model_router_v2"
+model = "gpt-6.2-sol"
+[model_providers.codex_model_router_v2]
+name = "OpenAI"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#;
+        let provider = r#"model_provider = "cc-switch-official"
+[model_providers.cc-switch-official]
+name = "OpenAI"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#;
+        let merged = merge_codex_provider_config_texts(live, provider).expect("merge");
+        let doc = merged.parse::<DocumentMut>().expect("valid toml");
+        assert_eq!(
+            doc["model_provider"].as_str(),
+            Some(CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID)
+        );
+        let providers = doc["model_providers"].as_table().expect("providers");
+        let router = providers
+            .get(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+            .expect("legacy router bucket kept as alias");
+        assert_eq!(
+            router["base_url"].as_str(),
+            Some("http://127.0.0.1:15721/v1")
+        );
+        assert!(codex_provider_table_has_custom_history_alias_marker(
+            providers
+                .get(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+                .expect("router alias")
+        ));
     }
 }

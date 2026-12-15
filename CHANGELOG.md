@@ -5,6 +5,20 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-24] - 2026-12-15
+
+### Fixed
+
+- **Old Codex chats stay resumable after switching provider mode**: a thread
+  created while MultiRouter (`codex_model_router_v2`) or the official proxy
+  (`cc-switch-official`) was active keeps that provider id in its stored
+  metadata; switching to another managed route removed the table and Codex
+  Desktop then refused to resume the chat ("provider is no longer
+  configured"). CCSM now keeps a local-proxy alias for every managed provider
+  id, cloned from the active route, so historical chats keep resolving while
+  other threads use the newly selected route. User-owned provider tables are
+  never replaced.
+
 ## [3.20.4-23] - 2026-12-14
 
 ### Fixed
