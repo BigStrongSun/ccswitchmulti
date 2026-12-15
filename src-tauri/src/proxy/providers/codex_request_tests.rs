@@ -1047,6 +1047,77 @@ fn reasoning_text_replay_is_opt_in_for_responses_dialect() {
 }
 
 #[test]
+fn deepseek_responses_keeps_placeholder_reasoning_for_encrypted_only_history() {
+    let policy = CodexThirdPartyRequestPolicy::compile(&{
+        let mut provider = third_party_provider("openai_responses");
+        provider.settings_config["base_url"] = json!("https://api.deepseek.com/v1");
+        provider.settings_config["config"] = json!(
+            r#"model = "deepseek-flash"
+model_provider = "third-party"
+[model_providers.third-party]
+base_url = "https://api.deepseek.com/v1"
+wire_api = "responses"
+"#
+        );
+        provider
+    })
+    .expect("compile DeepSeek request policy");
+    let body = json!({
+        "model": "deepseek-flash",
+        "input": [
+            {"type": "reasoning", "id": "rs_enc", "summary": [],
+             "encrypted_content": "gAAAAAencrypted-only"},
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "hi"}]}
+        ]
+    });
+    let prepared = policy
+        .prepare(
+            CodexRequestTransport::Responses,
+            body,
+            CodexRequestOptions {
+                history_replay: Some(HistoryReplay::ResponsesReasoningTextContent),
+                ..CodexRequestOptions::default()
+            },
+        )
+        .expect("prepare DeepSeek replay");
+    let replay = &prepared.body["input"][0];
+    assert_eq!(
+        replay["content"],
+        json!([{ "type": "reasoning_text", "text": " " }])
+    );
+    assert_eq!(replay["summary"], json!([]));
+    assert!(replay.get("encrypted_content").is_none());
+}
+
+#[test]
+fn generic_responses_still_drops_encrypted_only_reasoning_history() {
+    let policy = CodexThirdPartyRequestPolicy::compile(&third_party_provider("openai_responses"))
+        .expect("compile third-party request policy");
+    let body = json!({
+        "model": "visible-model",
+        "input": [
+            {"type": "reasoning", "id": "rs_enc", "summary": [],
+             "encrypted_content": "gAAAAAencrypted-only"},
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "hi"}]}
+        ]
+    });
+    let prepared = policy
+        .prepare(
+            CodexRequestTransport::Responses,
+            body,
+            CodexRequestOptions {
+                history_replay: Some(HistoryReplay::ResponsesReasoningTextContent),
+                ..CodexRequestOptions::default()
+            },
+        )
+        .expect("prepare generic replay");
+    assert_eq!(prepared.body["input"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared.body["input"][0]["role"], "user");
+}
+
+#[test]
 fn moonshot_schema_requires_an_object_root_even_when_codex_omits_root_type() {
     let policy = CodexThirdPartyRequestPolicy::compile(&third_party_provider("openai_responses"))
         .expect("compile third-party request policy");

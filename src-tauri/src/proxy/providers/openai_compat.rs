@@ -290,6 +290,21 @@ pub(crate) fn normalize_codex_responses_passthrough_request_for_transport(
 ///   两者都无可读文本（只剩不透明密文）时直接丢弃该 item——密文对任何第三方
 ///   都不可用，保留只会招致拒绝。
 pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Value) -> Value {
+    normalize_third_party_responses_reasoning_items_with_placeholder(request_body, false)
+}
+
+/// Same normalization, optionally keeping a schema-valid reasoning item for
+/// encrypted-only history.
+///
+/// DeepSeek's Responses thinking mode (with `tools` present) requires a
+/// `reasoning_text` item before every assistant step and rejects a step whose
+/// reasoning was dropped with HTTP 400. A single space satisfies its non-empty
+/// check without inventing reasoning content; callers opt in only for
+/// endpoints verified to need it.
+pub(crate) fn normalize_third_party_responses_reasoning_items_with_placeholder(
+    request_body: Value,
+    placeholder_for_encrypted_only: bool,
+) -> Value {
     let Value::Object(mut body) = request_body else {
         return request_body;
     };
@@ -300,7 +315,9 @@ pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Valu
 
     let mut normalized_items = Vec::with_capacity(items.len());
     for item in items.drain(..) {
-        if let Some(normalized) = normalize_third_party_responses_reasoning_item(item) {
+        if let Some(normalized) =
+            normalize_third_party_responses_reasoning_item(item, placeholder_for_encrypted_only)
+        {
             normalized_items.push(normalized);
         }
     }
@@ -319,7 +336,10 @@ pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Valu
 /// - `None`: item 没有任何可读 reasoning 文本（只有不透明密文），应丢弃。
 ///   副作用:
 /// - 无。
-fn normalize_third_party_responses_reasoning_item(item: Value) -> Option<Value> {
+fn normalize_third_party_responses_reasoning_item(
+    item: Value,
+    placeholder_for_encrypted_only: bool,
+) -> Option<Value> {
     let Value::Object(mut object) = item else {
         return Some(item);
     };
@@ -327,7 +347,8 @@ fn normalize_third_party_responses_reasoning_item(item: Value) -> Option<Value> 
         return Some(Value::Object(object));
     }
 
-    let text = third_party_reasoning_readable_text(&object)?;
+    let text = third_party_reasoning_readable_text(&object)
+        .or_else(|| placeholder_for_encrypted_only.then(|| " ".to_string()))?;
 
     object.insert(
         "content".to_string(),

@@ -5,6 +5,19 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-27] - 2026-12-16
+
+### Fixed
+
+- **Encrypted-only reasoning history on DeepSeek Responses**: v26 forced
+  `reasoning_text` replay for `api.deepseek.com`, but reasoning items that had
+  only official `encrypted_content` (no summary/content) were still dropped.
+  DeepSeek requires a leading reasoning item for every assistant step when
+  `tools` are present and answered 400 when the item vanished. For DeepSeek
+  Responses only, such items now keep a minimal one-space `reasoning_text`
+  placeholder (enough for the upstream's non-empty check without fabricating
+  model reasoning); other third-party endpoints still drop unreadable items.
+
 ## [3.20.4-26] - 2026-12-16
 
 ### Fixed

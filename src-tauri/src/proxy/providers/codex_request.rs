@@ -239,7 +239,10 @@ impl CodexThirdPartyRequestPolicy {
         if transport == CodexRequestTransport::Responses {
             body = match options.history_replay.unwrap_or(HistoryReplay::NativeOnly) {
                 HistoryReplay::ResponsesReasoningTextContent => {
-                    super::openai_compat::normalize_third_party_responses_reasoning_items(body)
+                    super::openai_compat::normalize_third_party_responses_reasoning_items_with_placeholder(
+                        body,
+                        responses_endpoint_needs_encrypted_reasoning_placeholder(&self.base_url),
+                    )
                 }
                 HistoryReplay::Omit => omit_responses_reasoning_items(body),
                 HistoryReplay::NativeOnly | HistoryReplay::ChatReasoningContent => body,
@@ -362,6 +365,19 @@ impl CodexThirdPartyRequestPolicy {
         }
         Ok(logical_body)
     }
+}
+
+/// DeepSeek Responses rejects a tool-call step whose reasoning item was
+/// dropped for having no readable text. Keep a minimal reasoning_text
+/// placeholder for that endpoint only.
+fn responses_endpoint_needs_encrypted_reasoning_placeholder(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+        })
+        .unwrap_or(false)
 }
 
 fn omit_responses_reasoning_items(mut body: Value) -> Value {
