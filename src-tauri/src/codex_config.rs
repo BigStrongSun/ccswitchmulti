@@ -7371,10 +7371,13 @@ fn install_codex_managed_history_proxy_aliases(config_text: &str) -> Result<Stri
     let Some(active_id) = active_codex_model_provider_id(&doc) else {
         return Ok(config_text.to_string());
     };
-    if !MANAGED_PROVIDER_IDS
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(&active_id))
+    if !active_id.eq_ignore_ascii_case(CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID)
+        && !active_id.eq_ignore_ascii_case(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
     {
+        // History aliases are only meaningful between CCSM's two managed proxy
+        // routes (official proxy and MultiRouter). A plain third-party provider
+        // is not a route old official/router chats can reuse, and cloning it
+        // would only pollute the config.
         return Ok(config_text.to_string());
     }
     let Some(source_item) = doc
@@ -7386,6 +7389,12 @@ fn install_codex_managed_history_proxy_aliases(config_text: &str) -> Result<Stri
         return Ok(config_text.to_string());
     };
     if !source_item.is_table() && !source_item.is_inline_table() {
+        return Ok(config_text.to_string());
+    }
+    // Only a local-proxy route may publish historical aliases. A user-owned
+    // remote provider (for example custom -> https://provider.example/v1) is
+    // not CCSM's route and must not be cloned into other provider ids.
+    if !codex_provider_table_has_takeover_artifact(&source_item) {
         return Ok(config_text.to_string());
     }
     if doc.get("model_providers").is_none() {
@@ -7461,6 +7470,7 @@ fn remove_stale_cc_switch_model_provider_sections(
             for provider_id in [
                 CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
                 CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+                CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID,
             ] {
                 if target_provider
                     .as_deref()
@@ -7471,6 +7481,7 @@ fn remove_stale_cc_switch_model_provider_sections(
 
                 let should_remove = providers.get(provider_id).is_some_and(|item| {
                     provider_id == CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID
+                        || provider_id == CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID
                         || codex_provider_table_has_proxy_placeholder(item)
                         || codex_provider_table_has_custom_history_alias_marker(item)
                 });

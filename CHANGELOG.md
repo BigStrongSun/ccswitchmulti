@@ -5,6 +5,17 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-25] - 2026-12-15
+
+### Fixed
+
+- **History aliases are limited to CCSM's managed proxy routes**: v24 could
+  clone a user-owned remote `custom` provider into the managed provider ids
+  and leave a stale alias after exit/restore. Aliases are now installed only
+  when the active route is the official proxy (`cc-switch-official`) or
+  MultiRouter (`codex_model_router_v2`), and stale aliases are cleaned when
+  switching back to a plain provider.
+
 ## [3.20.4-24] - 2026-12-15
 
 ### Fixed
