@@ -3200,7 +3200,17 @@ fn should_wrap_native_codex_responses_stream(
     request_is_streaming: bool,
     response: &super::hyper_client::ProxyResponse,
 ) -> bool {
-    request_is_streaming && response.status().is_success() && !response.is_json()
+    request_is_streaming
+        && response.status().is_success()
+        && !response.is_json()
+        && response
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .is_none_or(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|text| text.eq_ignore_ascii_case("identity"))
+            })
 }
 
 pub async fn handle_grokbuild_responses(
@@ -3242,12 +3252,24 @@ async fn handle_responses_for_app(
         .await
         .map_err(|e| ProxyError::Internal(format!("Failed to read request body: {e}")))?
         .to_bytes();
+    let codex_wire_snapshot = if app_type == AppType::Codex {
+        Some((headers.clone(), body_bytes.clone()))
+    } else {
+        None
+    };
     let body_bytes = decode_and_record_codex_inbound_encoding(
         &app_type,
         &mut headers,
         body_bytes,
         &mut extensions,
     )?;
+    if let Some((wire_headers, wire_body)) = codex_wire_snapshot {
+        extensions.insert(super::forwarder::CodexRawHttpRequest {
+            wire_body,
+            wire_headers,
+            decoded_body: body_bytes.clone(),
+        });
+    }
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
     let request_body_for_history = body.clone();

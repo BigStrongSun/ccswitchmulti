@@ -436,6 +436,7 @@ export interface RectifierConfig {
   requestThinkingBudget: boolean;
   requestMediaFallback: boolean;
   requestMediaHeuristic: boolean;
+  codexNativeHttpPassthrough: boolean;
 }
 
 export interface OptimizerConfig {

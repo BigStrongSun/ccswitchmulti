@@ -5,6 +5,27 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-31] - 2026-12-16
+
+### Added
+
+- **Rectifier → Codex experimental switch for native HTTP passthrough**:
+  `codexNativeHttpPassthrough` (default off) lets eligible official Codex
+  native-auth requests use the client's original HTTP headers and request-body
+  bytes (`Accept-Encoding` such as `zstd,gzip`, header order, raw JSON). It
+  skips the OAuth body normalizer, item-id normalization, `_` key filtering,
+  canonical key ordering, and request-body zstd compression for that route.
+  Requests that actually need compatibility repairs (mixed-provider history,
+  foreign encrypted reasoning, noncanonical replay ids, compaction envelopes,
+  model remapping, provider overrides) automatically fall back to the existing
+  pipeline. Managed OAuth and transformed routes are unchanged.
+
+### Fixed
+
+- Compressed native Codex SSE responses are forwarded as raw bytes instead of
+  being fed to CCSM's SSE inspector, preventing broken event parsing when a
+  client-provided `Accept-Encoding` leads to a compressed response.
+
 ## [3.20.4-30] - 2026-12-16
 
 ### Fixed

@@ -235,6 +235,161 @@ fn should_passthrough_codex_official_auth(
         && !headers.contains_key("x-cc-switch-external-openai-api")
 }
 
+/// 客户端发给本地代理的原始 Codex HTTP 请求快照。
+///
+/// 整流器里的 Codex 原生 HTTP 透传开关开启时，符合条件的官方请求会直接
+/// 复用这里的原始字节与原始头（只替换 host、删除 x-cc-switch-* 本地控制头），
+/// 不再经过 JSON 解析重排、请求体归一化或 zstd 压缩。
+#[derive(Debug, Clone)]
+pub struct CodexRawHttpRequest {
+    /// 客户端在网络上发送的原始 body 字节（若客户端压缩过请求，保持压缩形态）。
+    pub wire_body: Bytes,
+    /// 客户端在网络上发送的原始请求头（含 x-cc-switch-*，出站时再过滤）。
+    pub wire_headers: http::HeaderMap,
+    /// 已按 content-encoding 解码后的 body 字节，仅用于路由判定与语义比对。
+    pub decoded_body: Bytes,
+}
+
+const CODEX_OFFICIAL_FORBIDS_CONTENT_ITEM_TYPES: &[&str] = &[
+    "additional_tools",
+    "item_reference",
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "mcp_tool_call",
+    "mcp_tool_call_output",
+    "tool_search_call",
+    "tool_search_output",
+    "local_shell_call",
+    "computer_call",
+    "computer_call_output",
+    "file_search_call",
+    "code_interpreter_call",
+    "web_search_call",
+    "image_generation_call",
+    "compaction",
+    "compaction_trigger",
+    "context_compaction",
+];
+
+fn codex_strict_encrypted_looks_official(value: &str) -> bool {
+    value.len() >= 64 && value.starts_with("gAAAAA") && value.is_ascii()
+}
+
+fn codex_strict_item_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+/// 判断原始请求是否会触发官方归一化器的任何兼容修复。
+///
+/// 返回 `Err(reason)` 时，即使整流器开关开启也必须回退到现有归一化管线，
+/// 用于混合供应商历史、第三方密文 reasoning、非标准回放 id 等场景。
+fn codex_native_body_needs_no_compatibility_repair(body: &Value) -> Result<(), &'static str> {
+    let Some(input) = body.get("input").and_then(Value::as_array) else {
+        return Err("input is not an array");
+    };
+    for item in input {
+        let Some(object) = item.as_object() else {
+            return Err("input item is not an object");
+        };
+        let item_type = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(name) = object.get("name").and_then(Value::as_str) {
+            if !codex_strict_item_name_is_valid(name) {
+                return Err("item name needs sanitization");
+            }
+        }
+        if let Some(id) = object.get("id").and_then(Value::as_str) {
+            let canonical = match item_type {
+                "message" => id.starts_with("msg_"),
+                "function_call" => id.starts_with("fc_"),
+                "custom_tool_call" => id.starts_with("ctc_"),
+                "web_search_call" => id.starts_with("ws_"),
+                _ => true,
+            };
+            if !canonical {
+                return Err("noncanonical replay item id");
+            }
+        }
+        match item_type {
+            "reasoning" => {
+                if object.contains_key("content") {
+                    return Err("reasoning content needs projection");
+                }
+                match object
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(encrypted) if codex_strict_encrypted_looks_official(encrypted) => {}
+                    Some(_) => return Err("foreign encrypted reasoning needs cleanup"),
+                    None => {
+                        if object.contains_key("id") || object.contains_key("status") {
+                            return Err("plain reasoning replay metadata needs cleanup");
+                        }
+                    }
+                }
+            }
+            "agent_message" => {
+                if let Some(parts) = object.get("content").and_then(Value::as_array) {
+                    for part in parts {
+                        if part.get("type").and_then(Value::as_str) == Some("encrypted_content") {
+                            if let Some(encrypted) = part
+                                .get("encrypted_content")
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                            {
+                                if !super::providers::codex_multi_agent::looks_like_codex_opaque_encrypted_content(encrypted)
+                                {
+                                    return Err("plaintext agent encrypted_content needs recovery");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "compaction" => {
+                if let Some(encrypted) = object
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    if !codex_strict_encrypted_looks_official(encrypted) {
+                        return Err("foreign compaction payload needs projection");
+                    }
+                }
+            }
+            other => {
+                if CODEX_OFFICIAL_FORBIDS_CONTENT_ITEM_TYPES.contains(&other)
+                    && object.contains_key("content")
+                {
+                    return Err("redundant tool item content needs cleanup");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验快照与当前（归一化前）请求体语义一致，且不需要任何兼容修复。
+fn codex_raw_http_matches_unrepaired_body(
+    raw: &CodexRawHttpRequest,
+    request_body: &Value,
+) -> Result<(), &'static str> {
+    let raw_body: Value =
+        serde_json::from_slice(&raw.decoded_body).map_err(|_| "raw body is not valid JSON")?;
+    if &raw_body != request_body {
+        return Err("pre-normalization transforms changed the request body");
+    }
+    codex_native_body_needs_no_compatibility_repair(request_body)
+}
+
 pub struct ForwardResult {
     pub response: ProxyResponse,
     pub provider: Provider,
@@ -3169,6 +3324,55 @@ impl RequestForwarder {
             && headers.contains_key(http::HeaderName::from_static(
                 "x-openai-internal-codex-responses-lite",
             ));
+        // Codex 原生 HTTP 严格透传（整流器 Codex 实验开关）。
+        // 仅在官方原生认证、无协议转换、无模型/媒体改写、请求体无需
+        // 兼容修复且拿到客户端原始字节快照时启用；否则保持现有整流管线。
+        let codex_native_http_passthrough = if self.rectifier_config.codex_native_http_passthrough
+            && matches!(app_type, AppType::Codex)
+            && self.preserve_codex_client_originator
+            && codex_official_auth_passthrough
+            && super::providers::is_codex_official_provider(provider)
+            && endpoint.contains("responses")
+            && !endpoint.contains("compact")
+            && !needs_transform
+            && !codex_responses_to_chat
+            && !codex_responses_to_messages
+            && !codex_responses_to_anthropic
+            && extensions.get::<VerifiedExternalAgentRequest>().is_none()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
+                .is_none()
+        {
+            match extensions.get::<CodexRawHttpRequest>() {
+                Some(raw) => match codex_raw_http_matches_unrepaired_body(raw, &request_body) {
+                    Ok(()) => {
+                        log::debug!(
+                            "[Codex] Native HTTP strict passthrough enabled (provider={})",
+                            provider.id
+                        );
+                        true
+                    }
+                    Err(reason) => {
+                        log::debug!(
+                            "[Codex] Native HTTP strict passthrough skipped: {reason} (provider={})",
+                            provider.id
+                        );
+                        false
+                    }
+                },
+                None => {
+                    log::debug!(
+                        "[Codex] Native HTTP strict passthrough skipped: raw request snapshot unavailable (provider={})",
+                        provider.id
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let normalize_codex_oauth_responses =
             should_normalize_codex_oauth_responses_passthrough_body(
                 app_type,
@@ -3178,7 +3382,9 @@ impl RequestForwarder {
                 codex_responses_to_chat,
                 codex_responses_to_messages,
             );
-        let mut request_body = if normalize_codex_oauth_responses {
+        let mut request_body = if codex_native_http_passthrough {
+            request_body
+        } else if normalize_codex_oauth_responses {
             super::providers::openai_compat::normalize_codex_oauth_responses_request(
                 request_body,
                 codex_responses_lite_requested,
@@ -3198,17 +3404,21 @@ impl RequestForwarder {
         } else {
             request_body
         };
-        request_body = normalize_lm_studio_responses_request(
-            app_type,
-            provider,
-            endpoint,
-            !needs_transform
-                && !codex_responses_to_chat
-                && !codex_responses_to_messages
-                && !codex_responses_to_anthropic,
-            request_body,
-        );
-        if should_make_codex_v2_agents_plaintext(app_type, codex_router_provider) {
+        if !codex_native_http_passthrough {
+            request_body = normalize_lm_studio_responses_request(
+                app_type,
+                provider,
+                endpoint,
+                !needs_transform
+                    && !codex_responses_to_chat
+                    && !codex_responses_to_messages
+                    && !codex_responses_to_anthropic,
+                request_body,
+            );
+        }
+        if !codex_native_http_passthrough
+            && should_make_codex_v2_agents_plaintext(app_type, codex_router_provider)
+        {
             let changed = super::providers::openai_compat::make_codex_v2_agents_messages_plaintext(
                 &mut request_body,
             );
@@ -3219,6 +3429,7 @@ impl RequestForwarder {
             }
         }
         if matches!(app_type, AppType::Codex)
+            && !codex_native_http_passthrough
             && endpoint.contains("responses")
             && super::providers::is_codex_official_provider(provider)
         {
@@ -3233,7 +3444,9 @@ impl RequestForwarder {
                 );
             }
         }
-        let mut filtered_body = if let Some(policy) = codex_third_party_request_policy.as_ref() {
+        let mut filtered_body = if codex_native_http_passthrough {
+            request_body
+        } else if let Some(policy) = codex_third_party_request_policy.as_ref() {
             policy.finalize_body(
                 codex_request_transport,
                 request_body,
@@ -3306,7 +3519,7 @@ impl RequestForwarder {
             || codex_responses_to_chat
             || codex_responses_to_messages
             || codex_responses_to_anthropic
-            || request_is_streaming;
+            || (request_is_streaming && !codex_native_http_passthrough);
 
         let codex_chat_request_shape =
             codex_responses_to_chat.then(|| summarize_codex_chat_request_shape(&filtered_body));
@@ -3706,7 +3919,24 @@ impl RequestForwarder {
         let mut saw_anthropic_beta = false;
         let mut saw_anthropic_version = false;
 
-        for (key, value) in headers {
+        let client_headers: Vec<(http::HeaderName, http::HeaderValue)> =
+            if codex_native_http_passthrough {
+                extensions
+                    .get::<CodexRawHttpRequest>()
+                    .map(|raw| {
+                        raw.wire_headers
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            };
+        for (key, value) in &client_headers {
             let key_str = key.as_str();
 
             if outbound_header_is_local_only(key) {
@@ -3949,7 +4179,12 @@ impl RequestForwarder {
 
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
-        let mut body_bytes = if matches!(method, &http::Method::GET | &http::Method::HEAD) {
+        let mut body_bytes = if codex_native_http_passthrough {
+            extensions
+                .get::<CodexRawHttpRequest>()
+                .map(|raw| raw.wire_body.to_vec())
+                .unwrap_or_default()
+        } else if matches!(method, &http::Method::GET | &http::Method::HEAD) {
             Vec::new()
         } else {
             serde_json::to_vec(&filtered_body).map_err(|e| {
@@ -3969,7 +4204,7 @@ impl RequestForwarder {
                 provider,
                 &mut ordered_headers,
             );
-        } else {
+        } else if !codex_native_http_passthrough {
             apply_local_proxy_header_overrides(
                 &mut ordered_headers,
                 provider
@@ -3985,11 +4220,13 @@ impl RequestForwarder {
             &self.session_id,
             self.session_client_provided,
         );
-        enforce_codex_oauth_originator(
-            &mut ordered_headers,
-            is_codex_oauth || codex_official_auth_passthrough,
-            self.preserve_codex_client_originator,
-        );
+        if !codex_native_http_passthrough {
+            enforce_codex_oauth_originator(
+                &mut ordered_headers,
+                is_codex_oauth || codex_official_auth_passthrough,
+                self.preserve_codex_client_originator,
+            );
+        }
 
         reject_proxy_placeholder_for_managed_account_upstream(&url, &ordered_headers)?;
 
@@ -4000,7 +4237,8 @@ impl RequestForwarder {
             .to_string();
         let responses_lite_fallback_key =
             codex_responses_lite_fallback_key(&provider.id, &url, &responses_lite_request_model);
-        let responses_lite_fallback_cached = codex_responses_lite_requested
+        let responses_lite_fallback_cached = !codex_native_http_passthrough
+            && codex_responses_lite_requested
             && self
                 .codex_responses_lite_fallback_active(&responses_lite_fallback_key)
                 .await;
@@ -4019,18 +4257,19 @@ impl RequestForwarder {
         let inbound_codex_encoding = extensions.get::<CodexInboundEncoding>().copied();
         let trusted_native_official_passthrough =
             self.preserve_codex_client_originator && codex_official_auth_passthrough;
-        let zstd_compress_codex_official_upstream = should_zstd_compress_codex_official_upstream(
-            app_type,
-            method,
-            &url,
-            is_codex_oauth || codex_official_auth_passthrough,
-            needs_transform
-                || codex_responses_to_chat
-                || codex_responses_to_messages
-                || codex_responses_to_anthropic,
-            trusted_native_official_passthrough,
-            inbound_codex_encoding,
-        );
+        let zstd_compress_codex_official_upstream = !codex_native_http_passthrough
+            && should_zstd_compress_codex_official_upstream(
+                app_type,
+                method,
+                &url,
+                is_codex_oauth || codex_official_auth_passthrough,
+                needs_transform
+                    || codex_responses_to_chat
+                    || codex_responses_to_messages
+                    || codex_responses_to_anthropic,
+                trusted_native_official_passthrough,
+                inbound_codex_encoding,
+            );
         body_bytes = encode_codex_official_upstream_body(
             &mut ordered_headers,
             body_bytes,
@@ -10092,6 +10331,208 @@ mod tests {
             }
         }
         panic!("HTTP request ended before the complete body arrived");
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_passthrough_forwards_exact_wire_bytes_and_accept_encoding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind strict passthrough upstream");
+        let upstream = format!(
+            "http://{}",
+            listener.local_addr().expect("upstream address")
+        );
+        let capture = tokio::spawn(capture_single_http_request(listener));
+
+        let mut official = test_codex_official_provider();
+        official.settings_config["codexTestBaseUrl"] = json!(upstream);
+        let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        forwarder.preserve_codex_client_originator = true;
+        forwarder.rectifier_config.codex_native_http_passthrough = true;
+
+        let wire_body = Bytes::from_static(
+            br#"{ "model": "gpt-6.2-sol", "stream": true, "store": false, "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}] }"#,
+        );
+        let mut wire_headers = HeaderMap::new();
+        wire_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        wire_headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer desktop-access-token"),
+        );
+        wire_headers.insert("originator", HeaderValue::from_static("Codex Desktop"));
+        wire_headers.insert("accept-encoding", HeaderValue::from_static("zstd,gzip"));
+        wire_headers.insert(
+            "x-codex-beta-features",
+            HeaderValue::from_static("respect_system_proxy,remote_compaction_v2"),
+        );
+        wire_headers.insert("x-cc-switch-proxy-mode", HeaderValue::from_static("router"));
+        let mut headers = wire_headers.clone();
+        headers.remove("x-cc-switch-proxy-mode");
+        let mut extensions = Extensions::new();
+        extensions.insert(CodexRawHttpRequest {
+            wire_body: wire_body.clone(),
+            wire_headers,
+            decoded_body: wire_body.clone(),
+        });
+        let parsed_body: Value =
+            serde_json::from_slice(&wire_body).expect("parse strict passthrough fixture");
+
+        forwarder
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/v1/responses",
+                parsed_body,
+                headers,
+                extensions,
+                vec![official],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("forward strict request: {}", error.error));
+
+        let (captured_head, captured_body) = capture.await.expect("capture task");
+        assert_eq!(captured_body, wire_body.to_vec());
+        let lower = captured_head.to_ascii_lowercase();
+        assert!(lower.contains("accept-encoding: zstd,gzip"), "{lower}");
+        assert!(lower.contains("originator: codex desktop"), "{lower}");
+        assert!(
+            lower.contains("x-codex-beta-features: respect_system_proxy,remote_compaction_v2"),
+            "{lower}"
+        );
+        assert!(!lower.contains("x-cc-switch-proxy-mode"), "{lower}");
+        assert!(!lower.contains("content-encoding"), "{lower}");
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_passthrough_toggle_off_keeps_existing_encoding_behavior() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind legacy upstream");
+        let upstream = format!(
+            "http://{}",
+            listener.local_addr().expect("upstream address")
+        );
+        let capture = tokio::spawn(capture_single_http_request(listener));
+
+        let mut official = test_codex_official_provider();
+        official.settings_config["codexTestBaseUrl"] = json!(upstream);
+        let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+
+        let wire_body = Bytes::from_static(
+            br#"{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer desktop-access-token"),
+        );
+        headers.insert("originator", HeaderValue::from_static("Codex Desktop"));
+        headers.insert("accept-encoding", HeaderValue::from_static("zstd,gzip"));
+        let mut extensions = Extensions::new();
+        extensions.insert(CodexRawHttpRequest {
+            wire_body: wire_body.clone(),
+            wire_headers: headers.clone(),
+            decoded_body: wire_body.clone(),
+        });
+        let parsed_body: Value = serde_json::from_slice(&wire_body).expect("parse legacy fixture");
+
+        forwarder
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/v1/responses",
+                parsed_body,
+                headers,
+                extensions,
+                vec![official],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("forward legacy request: {}", error.error));
+
+        let (captured_head, _) = capture.await.expect("capture task");
+        assert!(
+            captured_head
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity"),
+            "{captured_head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_passthrough_falls_back_when_history_needs_repair() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind repair fallback upstream");
+        let upstream = format!(
+            "http://{}",
+            listener.local_addr().expect("upstream address")
+        );
+        let capture = tokio::spawn(capture_single_http_request(listener));
+
+        let mut official = test_codex_official_provider();
+        official.settings_config["codexTestBaseUrl"] = json!(upstream);
+        let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        forwarder.preserve_codex_client_originator = true;
+        forwarder.rectifier_config.codex_native_http_passthrough = true;
+
+        let wire_body = Bytes::from_static(
+            br#"{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"type":"function_call","id":"call_vendor_function","call_id":"call_1","name":"exec_command","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"hi"}]}"#,
+        );
+        let mut wire_headers = HeaderMap::new();
+        wire_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        wire_headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer desktop-access-token"),
+        );
+        wire_headers.insert("originator", HeaderValue::from_static("Codex Desktop"));
+        wire_headers.insert("accept-encoding", HeaderValue::from_static("zstd,gzip"));
+        let mut headers = wire_headers.clone();
+        headers.remove("accept-encoding");
+        let mut extensions = Extensions::new();
+        extensions.insert(CodexRawHttpRequest {
+            wire_body: wire_body.clone(),
+            wire_headers,
+            decoded_body: wire_body.clone(),
+        });
+        let parsed_body: Value =
+            serde_json::from_slice(&wire_body).expect("parse repair fallback fixture");
+
+        forwarder
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/v1/responses",
+                parsed_body,
+                headers,
+                extensions,
+                vec![official],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("forward repair fallback request: {}", error.error));
+
+        let (captured_head, captured_body) = capture.await.expect("capture task");
+        let captured: Value =
+            serde_json::from_slice(&captured_body).expect("parse captured fallback body");
+        assert!(captured["input"][0].get("id").is_none());
+        assert!(captured_body
+            .windows(b"ccswitch".len())
+            .all(|window| window != b"ccswitch"));
+        assert!(
+            captured_head
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity"),
+            "{captured_head}"
+        );
     }
 
     // 验证只有上游明确返回 Responses-Lite 不支持时，才触发剥头重试。

@@ -439,7 +439,10 @@
         "mediaFallback": "不支援圖片降級",
         "mediaFallbackDescription": "當供應商不支援圖片輸入時（已宣告純文字能力，或上游回傳不支援圖片的錯誤），自動將圖片區塊替換為 [Unsupported Image] 標記，使對話不中斷",
         "mediaHeuristic": "純文字模型預判",
-        "mediaHeuristicDescription": "傳送前依內建的已確認純文字模型登錄表移除圖片。關閉只會停用代理的登錄表預判；已宣告純文字模型的處理與上游錯誤兜底仍會保留，且不會改變 Codex 模型目錄的能力宣告"
+        "mediaHeuristicDescription": "傳送前依內建的已確認純文字模型登錄表移除圖片。關閉只會停用代理的登錄表預判；已宣告純文字模型的處理與上游錯誤兜底仍會保留，且不會改變 Codex 模型目錄的能力宣告",
+        "codexGroup": "Codex",
+        "codexNativeHttpPassthrough": "Codex 原生 HTTP 透傳（實驗）",
+        "codexNativeHttpPassthroughDescription": "開啟後，符合條件的官方 Codex 原生認證請求會按用戶端原始 HTTP 標頭與請求體位元組轉送：保留 Accept-Encoding、標頭順序與原始 JSON，略過請求體正規化與壓縮。用於測試中轉識別和容量問題；不符合條件的混合歷史請求仍走原整流邏輯。關閉時行為與之前完全一致"
       },
       "optimizer": {
         "title": "Bedrock 請求最佳化工具",

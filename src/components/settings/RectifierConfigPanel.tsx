@@ -17,6 +17,7 @@ export function RectifierConfigPanel() {
     requestThinkingBudget: true,
     requestMediaFallback: true,
     requestMediaHeuristic: true,
+    codexNativeHttpPassthrough: false,
   });
   const [optimizerConfig, setOptimizerConfig] = useState<OptimizerConfig>({
     enabled: false,
@@ -139,6 +140,30 @@ export function RectifierConfigPanel() {
             disabled={!config.enabled || !config.requestMediaFallback}
             onCheckedChange={(checked) =>
               handleChange({ requestMediaHeuristic: checked })
+            }
+          />
+        </div>
+      </div>
+
+      <div className="space-y-4 border-t pt-6 mt-6">
+        <h4 className="text-sm font-medium text-muted-foreground">
+          {t("settings.advanced.rectifier.codexGroup")}
+        </h4>
+        <div className="flex items-center justify-between pl-4">
+          <div className="space-y-0.5">
+            <Label>
+              {t("settings.advanced.rectifier.codexNativeHttpPassthrough")}
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              {t(
+                "settings.advanced.rectifier.codexNativeHttpPassthroughDescription",
+              )}
+            </p>
+          </div>
+          <Switch
+            checked={config.codexNativeHttpPassthrough}
+            onCheckedChange={(checked) =>
+              handleChange({ codexNativeHttpPassthrough: checked })
             }
           />
         </div>
