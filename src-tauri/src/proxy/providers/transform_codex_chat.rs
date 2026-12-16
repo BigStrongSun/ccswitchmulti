@@ -118,10 +118,11 @@ pub(crate) fn response_message_item_id(response_id: &str) -> String {
 /// before replaying mixed-provider history to an OpenAI official Responses
 /// endpoint. Plain reasoning is inlined by removing its synthetic ID: OpenAI
 /// otherwise treats any `rs_*` ID as stored server state and rejects it under
-/// `store: false`. Other invalid vendor IDs are mapped deterministically so
-/// retries and prompt-cache prefixes stay stable. Encrypted reasoning is left
-/// untouched because its opaque payload can be bound to the original provider
-/// and item identity.
+/// `store: false`. Other invalid vendor IDs are removed as well (their
+/// `call_id` keeps call/output pairing); synthesizing `*_ccswitch_*` IDs left a
+/// visible relay fingerprint in the official request. Encrypted reasoning is
+/// left untouched because its opaque payload can be bound to the original
+/// provider and item identity.
 pub(crate) fn normalize_replayed_item_ids_for_openai(body: &mut Value) -> usize {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return 0;
@@ -166,18 +167,14 @@ pub(crate) fn normalize_replayed_item_ids_for_openai(body: &mut Value) -> usize 
         if id.starts_with(required_prefix) {
             continue;
         }
-        if item_type == "message" {
-            if let Some(object) = item.as_object_mut() {
-                object.remove("id");
-                changed += 1;
-            }
-            continue;
+        // Drop foreign item IDs instead of minting synthetic ones: a generated
+        // `fc_ccswitch_...` style ID is a visible relay fingerprint in the
+        // official ChatGPT request. `call_id` keeps the call/output pairing;
+        // `id` is optional on replayed input items.
+        if let Some(object) = item.as_object_mut() {
+            object.remove("id");
+            changed += 1;
         }
-        item["id"] = json!(format!(
-            "{required_prefix}ccswitch_{}",
-            short_sha256_hex(id.as_bytes())
-        ));
-        changed += 1;
     }
     changed
 }
@@ -7320,7 +7317,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_request_normalizes_noncanonical_replayed_web_search_ids() {
+    fn openai_request_drops_noncanonical_replayed_web_search_ids() {
         let mut body = json!({
             "model": "gpt-5.6-sol",
             "input": [
@@ -7340,9 +7337,7 @@ mod tests {
         });
 
         assert_eq!(normalize_replayed_item_ids_for_openai(&mut body), 1);
-        assert!(body["input"][0]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("ws_")));
+        assert!(body["input"][0].get("id").is_none());
         assert_eq!(body["input"][1]["id"], "ws_official_unchanged");
     }
 
@@ -7369,7 +7364,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_request_inlines_plain_reasoning_and_normalizes_tool_call_ids() {
+    fn openai_request_inlines_plain_reasoning_and_drops_tool_call_ids() {
         let mut body = json!({
             "model": "gpt-5.6-sol",
             "input": [
@@ -7399,12 +7394,10 @@ mod tests {
 
         assert_eq!(normalize_replayed_item_ids_for_openai(&mut body), 3);
         assert!(body["input"][0].get("id").is_none());
-        assert!(body["input"][1]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("fc_")));
-        assert!(body["input"][2]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("ctc_")));
+        assert!(body["input"][1].get("id").is_none());
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert!(body["input"][2].get("id").is_none());
+        assert_eq!(body["input"][2]["call_id"], "call_2");
     }
 
     #[test]

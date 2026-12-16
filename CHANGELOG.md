@@ -5,6 +5,20 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-28] - 2026-12-16
+
+### Fixed
+
+- **No relay-branded synthetic item IDs in official GPT replays**: when a
+  ChatGPT thread contains history from other providers, CCSM used to mint
+  `fc_ccswitch_<hash>` / `ctc_ccswitch_<hash>` / `ws_ccswitch_<hash>` item IDs
+  for noncanonical replayed function calls. Those IDs are a visible
+  CC Switch fingerprint in the request body and correlate with ChatGPT's
+  `service_unavailable_error` ("Selected model is at capacity") on long
+  mixed-provider threads. Noncanonical item IDs are now dropped instead
+  (`call_id` keeps call/output pairing), matching the existing handling for
+  replayed messages and plain reasoning.
+
 ## [3.20.4-27] - 2026-12-16
 
 ### Fixed

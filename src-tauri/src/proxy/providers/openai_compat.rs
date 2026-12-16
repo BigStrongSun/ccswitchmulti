@@ -2281,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_oauth_responses_normalizer_rewrites_third_party_web_search_id_for_official_replay() {
+    fn codex_oauth_responses_normalizer_drops_third_party_web_search_id_for_official_replay() {
         // A managed Codex OAuth route is materialized with a temporary route ID,
         // so the later built-in-provider gate does not run. The OAuth boundary
         // itself must canonicalize replay metadata before ChatGPT validates it.
@@ -2298,10 +2298,10 @@ mod tests {
             false,
         );
 
-        let id = normalized["input"][0]["id"]
-            .as_str()
-            .expect("web search item ID");
-        assert!(id.starts_with("ws_ccswitch_"), "unexpected ID: {id}");
+        assert!(
+            normalized["input"][0].get("id").is_none(),
+            "synthetic relay-branded ids must not be replayed to ChatGPT"
+        );
         assert_eq!(normalized["input"][0]["type"], "web_search_call");
         assert_eq!(normalized["input"][0]["status"], "completed");
         assert_eq!(normalized["input"][0]["action"]["type"], "search");
