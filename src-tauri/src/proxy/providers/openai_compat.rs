@@ -289,6 +289,7 @@ pub(crate) fn normalize_codex_responses_passthrough_request_for_transport(
 /// - 可读文本优先级：`content`（字符串或带 text 的 parts）> `summary`；
 ///   两者都无可读文本（只剩不透明密文）时直接丢弃该 item——密文对任何第三方
 ///   都不可用，保留只会招致拒绝。
+#[cfg(test)]
 pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Value) -> Value {
     normalize_third_party_responses_reasoning_items_with_placeholder(request_body, false)
 }

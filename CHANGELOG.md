@@ -5,6 +5,14 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-29] - 2026-12-16
+
+### Build
+
+- Gate the test-only `normalize_third_party_responses_reasoning_items` helper
+  with `#[cfg(test)]`; production code now calls the placeholder-aware variant,
+  which made clippy's `-D dead-code` check fail the v28 build gate.
+
 ## [3.20.4-28] - 2026-12-16
 
 ### Fixed
