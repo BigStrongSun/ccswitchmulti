@@ -294,6 +294,43 @@ pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Valu
     normalize_third_party_responses_reasoning_items_with_placeholder(request_body, false)
 }
 
+/// 将第三方原生 Responses 上游不支持的 `compaction` 历史项改写为可读消息。
+///
+/// Codex 的官方压缩结果是不透明密文（非 `ocx1:`），vLLM/Qwen 等严格
+/// Responses 实现会以 `input items of type 'compaction' are not supported`
+/// 拒绝整个请求。可解码的 CCSM envelope 提取摘要；官方密文无法解密时写入
+/// 一条中性提示消息，保持历史合法且不编造内容。
+pub(crate) fn normalize_third_party_responses_compaction_items(request_body: Value) -> Value {
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return Value::Object(body);
+    };
+    for item in items.iter_mut() {
+        if item.get("type").and_then(Value::as_str) != Some("compaction") {
+            continue;
+        }
+        let summary = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .and_then(super::transform_codex_chat::codex_compaction_summary_from_envelope);
+        let text = match summary {
+            Some(summary) => format!("Earlier conversation was compacted. Summary:\n{summary}"),
+            None => "Earlier conversation was compacted, but its details are not readable by this provider.".to_string(),
+        };
+        *item = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": text
+            }]
+        });
+    }
+    Value::Object(body)
+}
+
 /// Same normalization, optionally keeping a schema-valid reasoning item for
 /// encrypted-only history.
 ///
@@ -3202,5 +3239,42 @@ mod tests {
         assert!(output.contains("\"completion_tokens\":2"));
         assert!(output.contains("\"prompt_tokens\":1"));
         assert!(output.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn third_party_responses_compaction_items_become_readable_user_messages() {
+        let body = json!({
+            "model": "qwen3.8",
+            "input": [
+                {
+                    "type": "compaction",
+                    "encrypted_content": super::super::transform_codex_chat::codex_compaction_envelope("short summary")
+                },
+                {
+                    "type": "compaction",
+                    "encrypted_content": "gAAAAAopaque-official-compaction"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}]
+                }
+            ]
+        });
+        let normalized = normalize_third_party_responses_compaction_items(body);
+        let input = normalized["input"].as_array().expect("input array");
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(
+            input[0]["content"][0]["text"],
+            "Earlier conversation was compacted. Summary:\nshort summary"
+        );
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "user");
+        assert!(input[1]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("details are not readable")));
+        assert_eq!(input[2]["content"][0]["text"], "hi");
+        assert!(input.iter().all(|item| item["type"] != "compaction"));
     }
 }

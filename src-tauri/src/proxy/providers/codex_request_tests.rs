@@ -1118,6 +1118,33 @@ fn generic_responses_still_drops_encrypted_only_reasoning_history() {
 }
 
 #[test]
+fn third_party_native_responses_replaces_compaction_history_items() {
+    let policy = CodexThirdPartyRequestPolicy::compile(&third_party_provider("openai_responses"))
+        .expect("compile third-party request policy");
+    let prepared = policy
+        .prepare(
+            CodexRequestTransport::Responses,
+            json!({
+                "model": "visible-model",
+                "input": [
+                    {"type": "compaction", "encrypted_content": "gAAAAAopaque"},
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "hi"}]}
+                ]
+            }),
+            CodexRequestOptions::default(),
+        )
+        .expect("prepare third-party Responses request");
+    let input = prepared.body["input"].as_array().expect("input array");
+    assert_eq!(input[0]["type"], "message");
+    assert_eq!(input[0]["role"], "user");
+    assert!(input[0]["content"][0]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("details are not readable")));
+    assert_eq!(input[1]["content"][0]["text"], "hi");
+}
+
+#[test]
 fn moonshot_schema_requires_an_object_root_even_when_codex_omits_root_type() {
     let policy = CodexThirdPartyRequestPolicy::compile(&third_party_provider("openai_responses"))
         .expect("compile third-party request policy");

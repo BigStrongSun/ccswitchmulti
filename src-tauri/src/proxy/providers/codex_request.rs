@@ -237,6 +237,7 @@ impl CodexThirdPartyRequestPolicy {
     ) -> Result<Value, ProxyError> {
         let mut body = self.apply_body_policy(body);
         if transport == CodexRequestTransport::Responses {
+            body = super::openai_compat::normalize_third_party_responses_compaction_items(body);
             body = match options.history_replay.unwrap_or(HistoryReplay::NativeOnly) {
                 HistoryReplay::ResponsesReasoningTextContent => {
                     super::openai_compat::normalize_third_party_responses_reasoning_items_with_placeholder(

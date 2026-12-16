@@ -5,6 +5,20 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-30] - 2026-12-16
+
+### Fixed
+
+- **Third-party Responses no longer reject Codex `compaction` history**:
+  switching a compacted GPT thread to a local Responses provider (for example
+  Qwen/vLLM) forwarded the private `type: "compaction"` input item and the
+  upstream answered HTTP 400 "input items of type 'compaction' are not
+  supported". Third-party native Responses requests now convert every
+  `compaction` item into a readable user message: `ocx1:` envelopes are
+  decoded into their summary; official opaque blobs become a neutral
+  "details are not readable by this provider" notice. Official ChatGPT
+  requests keep their native compaction item.
+
 ## [3.20.4-29] - 2026-12-16
 
 ### Build
