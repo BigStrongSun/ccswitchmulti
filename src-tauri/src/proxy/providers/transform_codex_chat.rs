@@ -1163,12 +1163,20 @@ fn map_capability_reasoning_effort<'a>(
     {
         return Ok(target);
     }
-    if !allowed.split(',').any(|candidate| candidate == effort) {
-        return Err(ProxyError::TransformError(format!(
-            "reasoning effort `{effort}` is not supported; allowed=[{allowed}]"
-        )));
+    if allowed.split(',').any(|candidate| candidate == effort) {
+        return Ok(effort);
     }
-    Ok(effort)
+    // Codex 新版本的显式关闭档位（disabled/off/none）是产品级信号，不在
+    // Provider 正向档位阶梯内，capability allowed 列表也不含它。实测官方
+    // ChatGPT backend 接受 `reasoning.effort="disabled"`（200 response.created），
+    // 因此关闭别名原样透传，交给上游执行用户意图；阶梯之外的真正未知
+    // 档位仍保持 fail-closed，不静默猜测。
+    if matches!(effort, "none" | "off" | "disabled") {
+        return Ok(effort);
+    }
+    Err(ProxyError::TransformError(format!(
+        "reasoning effort `{effort}` is not supported; allowed=[{allowed}]"
+    )))
 }
 
 /// 写入 vLLM/HF chat template 常用的嵌套 thinking 开关，同时保留已有 kwargs。
@@ -3446,6 +3454,16 @@ mod tests {
         // 真实档位 identity 映射
         assert_eq!(map_capability_reasoning_effort("low", mode).unwrap(), "low");
         assert_eq!(map_capability_reasoning_effort("max", mode).unwrap(), "max");
+        // Codex 新版显式关闭档位：不在正向阶梯也原样透传（官方 backend 实测接受）。
+        assert_eq!(
+            map_capability_reasoning_effort("disabled", mode).unwrap(),
+            "disabled"
+        );
+        assert_eq!(map_capability_reasoning_effort("off", mode).unwrap(), "off");
+        assert_eq!(
+            map_capability_reasoning_effort("none", mode).unwrap(),
+            "none"
+        );
         // 未知档位：无映射且不在 allowed，仍 fail closed
         assert!(map_capability_reasoning_effort("foo", mode).is_err());
     }

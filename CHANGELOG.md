@@ -5,6 +5,21 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-32] - 2026-12-18
+
+### Fixed
+
+- **Codex `reasoning.effort: "disabled"` no longer rejected with 422**: the
+  new Codex version offers an explicit "disabled" reasoning effort. On native
+  Responses routes with a capability-declared model (for example OpenAI
+  Official `gpt-6.3-astra`), CCSM's capability validation fail-closed because
+  the disable signal is not part of the provider's positive effort ladder
+  (`allowed=[low,medium,high,xhigh,max,ultra]`). Disable aliases
+  (`disabled`/`off`/`none`) that match neither the ladder nor a declared
+  mapping are now passed through verbatim — the official ChatGPT backend
+  accepts `disabled` (verified: HTTP 200 `response.created`) — while genuinely
+  unknown efforts still fail closed.
+
 ## [3.20.4-31] - 2026-12-16
 
 ### Added

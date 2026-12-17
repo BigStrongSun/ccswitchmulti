@@ -7550,6 +7550,57 @@ wire_api = "chat"
     }
 
     #[test]
+    fn native_responses_passes_disabled_effort_through_official_ladder() {
+        // 现场 422 回归：新版 Codex 在官方档位阶梯（low..max + Ultra 编排）外
+        // 发送显式关闭档位 `disabled`。官方 ChatGPT backend 实测接受该值，
+        // capability 校验必须原样透传，而不是 fail-closed 打断整个会话。
+        let provider = create_provider(json!({
+            "modelCatalog": {"models": [{
+                "model": "gpt-6.3-astra",
+                "reasoning": {
+                    "schemaVersion": 2,
+                    "supportStatus": "confirmed_supported",
+                    "controlKind": "graded",
+                    "supportedEfforts": ["low", "medium", "high", "xhigh", "max"],
+                    "defaultEffort": "high",
+                    "disableAllowed": true,
+                    "upstream": {
+                        "format": "string",
+                        "parameter": "reasoning_effort",
+                        "effortMap": {
+                            "low": "low",
+                            "medium": "medium",
+                            "high": "high",
+                            "xhigh": "xhigh",
+                            "max": "max"
+                        }
+                    },
+                    "codexUltraOrchestration": {"enabled": true},
+                    "outputFormat": "reasoning_text"
+                }
+            }]}
+        }));
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "input": "hello",
+            "reasoning": {"effort": "disabled"}
+        });
+
+        apply_codex_native_responses_reasoning_effort(&provider, &mut body)
+            .expect("disabled is a Codex product-level effort and must pass through");
+
+        assert_eq!(body["reasoning"]["effort"], "disabled");
+
+        // 阶梯外的未知档位仍 fail-closed。
+        let mut bad_body = json!({
+            "model": "gpt-6.3-astra",
+            "input": "hello",
+            "reasoning": {"effort": "ultramax"}
+        });
+        assert!(apply_codex_native_responses_reasoning_effort(&provider, &mut bad_body).is_err());
+    }
+
+    #[test]
     fn test_resolve_codex_chat_reasoning_explicit_meta_overrides_inference() {
         let mut provider = create_provider(json!({
             "config": r#"
