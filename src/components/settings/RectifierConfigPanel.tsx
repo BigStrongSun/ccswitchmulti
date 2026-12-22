@@ -17,7 +17,7 @@ export function RectifierConfigPanel() {
     requestThinkingBudget: true,
     requestMediaFallback: true,
     requestMediaHeuristic: true,
-    codexNativeHttpPassthrough: false,
+    codexNativeHttpPassthrough: true,
     codexUsageGateBypass: false,
   });
   const [optimizerConfig, setOptimizerConfig] = useState<OptimizerConfig>({

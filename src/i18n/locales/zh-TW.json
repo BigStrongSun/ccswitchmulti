@@ -441,7 +441,7 @@
         "mediaHeuristic": "純文字模型預判",
         "mediaHeuristicDescription": "傳送前依內建的已確認純文字模型登錄表移除圖片。關閉只會停用代理的登錄表預判；已宣告純文字模型的處理與上游錯誤兜底仍會保留，且不會改變 Codex 模型目錄的能力宣告",
         "codexGroup": "Codex",
-        "codexNativeHttpPassthrough": "Codex 原生 HTTP 透傳（實驗）",
+        "codexNativeHttpPassthrough": "Codex 原生 HTTP 透傳",
         "codexNativeHttpPassthroughDescription": "開啟後，符合條件的官方 Codex 原生認證請求會按用戶端原始 HTTP 標頭與請求體位元組轉送：保留 Accept-Encoding、標頭順序與原始 JSON，略過請求體正規化與壓縮。用於測試中轉識別和容量問題；不符合條件的混合歷史請求仍走原整流邏輯。關閉時行為與之前完全一致",
         "codexUsageGateBypass": "額度 gate 旁路",
         "codexUsageGateBypassDescription": "本地代理接管 Codex Desktop 的 /backend-api/codex/usage 額度輪詢（需為 app 設定 CODEX_APP_SERVER_CHATGPT_BASE_URL=http://127.0.0.1:15721），把 allowed 改寫為 true、limit_reached 改寫為 false，百分比與重置時間保留顯示。ChatGPT 週額度耗盡時，qwen/deepseek 等第三方模型的回合不再被 app 全域攔截；GPT 模型本身仍會按上游 429 報錯。關閉時行為與之前完全一致"

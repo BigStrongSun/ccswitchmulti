@@ -5,6 +5,18 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-34] - 2026-12-22
+
+### Changed
+
+- **Codex native HTTP passthrough is now a stable default-on switch**: the
+  Rectifier → Codex setting was renamed from "Codex 原生 HTTP 透传（实验）" to
+  "Codex 原生 HTTP 透传" and its default flipped to enabled (fresh installs and
+  users who never touched the setting). Eligible official native-auth
+  requests keep the client's original wire bytes/headers; anything needing
+  compatibility repair still falls back automatically. Existing saved
+  preferences are respected — turn it off once if you want the old pipeline.
+
 ## [3.20.4-33] - 2026-12-22
 
 ### Added

@@ -10419,7 +10419,9 @@ mod tests {
 
         let mut official = test_codex_official_provider();
         official.settings_config["codexTestBaseUrl"] = json!(upstream);
-        let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        // 默认已翻转为开启；本用例验证「显式关闭」时保持旧 identity 行为。
+        forwarder.rectifier_config.codex_native_http_passthrough = false;
 
         let wire_body = Bytes::from_static(
             br#"{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,

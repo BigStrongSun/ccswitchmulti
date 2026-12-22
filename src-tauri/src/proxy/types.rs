@@ -251,13 +251,13 @@ pub struct RectifierConfig {
     /// 仍保留「显式声明」与「上游兜底」，且不改变 Codex 模型目录声明。
     #[serde(default = "default_true")]
     pub request_media_heuristic: bool,
-    /// Codex 原生 HTTP 严格透传（实验开关，默认关闭）。
+    /// Codex 原生 HTTP 严格透传（默认开启）。
     ///
     /// 开启后，符合条件的官方 Codex 原生认证请求按客户端原始 HTTP 字节转发：
     /// 保留 Accept-Encoding、原始 JSON 字节和请求头顺序，跳过请求体归一化、
-    /// 压缩与合成字段。用于验证中转识别/容量问题；不满足条件的历史修正
-    /// 请求仍走原有整流逻辑。关闭时行为与之前完全一致。
-    #[serde(default)]
+    /// 压缩与合成字段，最大限度对齐原生 Codex 请求形态；不满足条件的历史修正
+    /// 请求自动回退原有整流逻辑。关闭时行为与旧版本完全一致。
+    #[serde(default = "default_true")]
     pub codex_native_http_passthrough: bool,
     /// Codex 额度 gate 旁路（默认关闭）。
     ///
@@ -286,7 +286,7 @@ impl Default for RectifierConfig {
             request_thinking_budget: true,
             request_media_fallback: true,
             request_media_heuristic: true,
-            codex_native_http_passthrough: false,
+            codex_native_http_passthrough: true,
             codex_usage_gate_bypass: false,
         }
     }

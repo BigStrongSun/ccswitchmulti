@@ -441,7 +441,7 @@
         "mediaHeuristic": "テキスト専用モデルの事前判定",
         "mediaHeuristicDescription": "送信前に、内蔵の確認済みテキスト専用モデル登録に基づいて画像を除去します。オフにしても無効になるのはプロキシの登録ベース事前処理だけで、宣言済みテキスト専用モデルの処理と上流エラー時のフォールバックは残り、Codex モデルカタログの能力宣言は変わりません",
         "codexGroup": "Codex",
-        "codexNativeHttpPassthrough": "Codex ネイティブ HTTP パススルー（実験的）",
+        "codexNativeHttpPassthrough": "Codex ネイティブ HTTP パススルー",
         "codexNativeHttpPassthroughDescription": "有効にすると、条件を満たす公式 Codex ネイティブ認証リクエストはクライアントの元の HTTP ヘッダーとリクエストボディのバイト列で転送されます。Accept-Encoding、ヘッダー順序、元の JSON を保持し、リクエストボディの正規化と圧縮を省略します。中継検出と容量の問題を検証するための機能です。互換性修復が必要なリクエストはこれまでどおり整流パイプラインを使います。オフにすると以前の動作に戻ります",
         "codexUsageGateBypass": "使用量ゲートバイパス",
         "codexUsageGateBypassDescription": "ローカルプロキシが Codex Desktop の /backend-api/codex/usage ポーリングを引き受け（app に CODEX_APP_SERVER_CHATGPT_BASE_URL=http://127.0.0.1:15721 の設定が必要）、allowed を true、limit_reached を false に書き換えます（表示用のパーセンテージとリセット時刻は保持）。ChatGPT 週次クォータを消費しきっても、qwen/deepseek などのサードパーティモデルのターンが app 全体でブロックされなくなります。GPT モデル自体は上流の 429 を返します。オフにすると以前の動作に戻ります"
