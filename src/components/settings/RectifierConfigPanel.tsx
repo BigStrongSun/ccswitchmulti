@@ -18,6 +18,7 @@ export function RectifierConfigPanel() {
     requestMediaFallback: true,
     requestMediaHeuristic: true,
     codexNativeHttpPassthrough: false,
+    codexUsageGateBypass: false,
   });
   const [optimizerConfig, setOptimizerConfig] = useState<OptimizerConfig>({
     enabled: false,
@@ -164,6 +165,22 @@ export function RectifierConfigPanel() {
             checked={config.codexNativeHttpPassthrough}
             onCheckedChange={(checked) =>
               handleChange({ codexNativeHttpPassthrough: checked })
+            }
+          />
+        </div>
+        <div className="flex items-center justify-between pl-4">
+          <div className="space-y-0.5">
+            <Label>
+              {t("settings.advanced.rectifier.codexUsageGateBypass")}
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              {t("settings.advanced.rectifier.codexUsageGateBypassDescription")}
+            </p>
+          </div>
+          <Switch
+            checked={config.codexUsageGateBypass}
+            onCheckedChange={(checked) =>
+              handleChange({ codexUsageGateBypass: checked })
             }
           />
         </div>

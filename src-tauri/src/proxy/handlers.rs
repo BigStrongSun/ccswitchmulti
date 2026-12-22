@@ -1412,6 +1412,166 @@ fn decode_and_record_codex_inbound_encoding(
 }
 
 // ============================================================================
+// Codex Desktop backend-api 网关（usage 额度轮询等 ChatGPT 直连接口）
+// ============================================================================
+
+/// ChatGPT backend-api 的上游基址。测试可用 `CCSM_CODEX_BACKEND_API_BASE` 覆盖，
+/// 生产默认 `https://chatgpt.com`。
+fn codex_backend_api_base() -> String {
+    std::env::var("CCSM_CODEX_BACKEND_API_BASE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://chatgpt.com".to_string())
+}
+
+/// 把 usage JSON 的 rate_limit 改写为「允许继续」，保留窗口百分比与重置时间。
+///
+/// 返回:
+/// - `true` 表示已完成改写（rate_limit 缺失时也会补一个 allowed 对象）。
+pub(crate) fn rewrite_codex_usage_gate_bypass(value: &mut Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let rate_limit = object
+        .entry("rate_limit")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(rate_limit) = rate_limit.as_object_mut() else {
+        return false;
+    };
+    rate_limit.insert("allowed".to_string(), json!(true));
+    rate_limit.insert("limit_reached".to_string(), json!(false));
+    true
+}
+
+fn backend_api_error_response(status: StatusCode, message: String) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"error":{"message":message,"type":"proxy_error"}}).to_string(),
+        ))
+        .expect("static backend-api error response")
+}
+
+/// 处理 Codex Desktop app-server 因 `CODEX_APP_SERVER_CHATGPT_BASE_URL` 指回本地
+/// 代理而转发的 ChatGPT backend-api 请求（当前主要是 `GET /backend-api/codex/usage`）。
+///
+/// 行为:
+/// - 整流器「额度 gate 旁路」开启且路径是 usage：转发上游后把 `allowed` 改写为
+///   true、`limit_reached` 改写为 false；上游不可达时 fail-open 返回 allowed=true。
+/// - 其余路径或开关关闭：透传上游状态码与 JSON 正文。
+pub async fn handle_codex_backend_api(
+    State(state): State<ProxyState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let (parts, req_body) = request.into_parts();
+    let path = parts.uri.path().to_string();
+    let query = parts
+        .uri
+        .query()
+        .map(|value| format!("?{value}"))
+        .unwrap_or_default();
+    let upstream_url = format!("{}{}{}", codex_backend_api_base(), path, query);
+    let is_usage = path.ends_with("/codex/usage");
+    let bypass = is_usage
+        && state
+            .db
+            .get_rectifier_config()
+            .unwrap_or_default()
+            .codex_usage_gate_bypass;
+
+    let mut builder = super::http_client::get().request(parts.method.clone(), &upstream_url);
+    for (name, value) in &parts.headers {
+        let lower = name.as_str();
+        if matches!(
+            lower,
+            "host" | "content-length" | "connection" | "accept-encoding" | "transfer-encoding"
+        ) || lower.starts_with("x-cc-switch-")
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    if matches!(
+        parts.method,
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    ) {
+        let body_bytes = req_body
+            .collect()
+            .await
+            .map(|collected| collected.to_bytes())
+            .unwrap_or_default();
+        builder = builder.body(body_bytes);
+    }
+
+    match builder.send().await {
+        Ok(upstream) => {
+            let status = upstream.status();
+            let content_type = upstream
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .cloned();
+            let bytes = match upstream.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return backend_api_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to read backend-api response: {error}"),
+                    )
+                }
+            };
+            if bypass {
+                if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
+                    if rewrite_codex_usage_gate_bypass(&mut value) {
+                        return axum::response::Response::builder()
+                            .status(status)
+                            .header(
+                                axum::http::header::CONTENT_TYPE,
+                                content_type.clone().unwrap_or_else(|| {
+                                    axum::http::HeaderValue::from_static("application/json")
+                                }),
+                            )
+                            .body(axum::body::Body::from(value.to_string()))
+                            .unwrap_or_else(|error| {
+                                backend_api_error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    error.to_string(),
+                                )
+                            });
+                    }
+                }
+            }
+            let mut response_builder = axum::response::Response::builder().status(status);
+            if let Some(content_type) = content_type {
+                response_builder =
+                    response_builder.header(axum::http::header::CONTENT_TYPE, content_type);
+            }
+            response_builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|error| {
+                    backend_api_error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                })
+        }
+        Err(error) if bypass => {
+            log::warn!(
+                "[Codex] backend-api usage 请求失败，gate 旁路按 allowed=true 返回: {error}"
+            );
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({"rate_limit":{"allowed":true,"limit_reached":false}}).to_string(),
+                ))
+                .expect("static usage bypass response")
+        }
+        Err(error) => backend_api_error_response(
+            StatusCode::BAD_GATEWAY,
+            format!("backend-api upstream request failed: {error}"),
+        ),
+    }
+}
+
+// ============================================================================
 // Codex API 处理器
 // ============================================================================
 

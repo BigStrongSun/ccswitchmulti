@@ -151,6 +151,7 @@ mod tests {
             request_media_fallback: true,
             request_media_heuristic: true,
             codex_native_http_passthrough: false,
+            codex_usage_gate_bypass: false,
         }
     }
 
@@ -162,6 +163,7 @@ mod tests {
             request_media_fallback: true,
             request_media_heuristic: true,
             codex_native_http_passthrough: false,
+            codex_usage_gate_bypass: false,
         }
     }
 
@@ -173,6 +175,7 @@ mod tests {
             request_media_fallback: true,
             request_media_heuristic: true,
             codex_native_http_passthrough: false,
+            codex_usage_gate_bypass: false,
         }
     }
 

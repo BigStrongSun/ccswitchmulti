@@ -259,6 +259,15 @@ pub struct RectifierConfig {
     /// 请求仍走原有整流逻辑。关闭时行为与之前完全一致。
     #[serde(default)]
     pub codex_native_http_passthrough: bool,
+    /// Codex 额度 gate 旁路（默认关闭）。
+    ///
+    /// Codex Desktop 的 app-server 会把 `/backend-api/codex/usage` 额度轮询发到
+    /// `CODEX_APP_SERVER_CHATGPT_BASE_URL` 指向的基址；开启本开关后，本地代理
+    /// 服务该请求并把 `rate_limit.allowed` 改写为 true、`limit_reached` 改写为
+    /// false（百分比与重置时间保留用于显示），使账号额度耗尽不再全局拦截
+    /// 所有模型的回合。上游不可达时同样 fail-open 返回 allowed=true。
+    #[serde(default)]
+    pub codex_usage_gate_bypass: bool,
 }
 
 fn default_true() -> bool {
@@ -278,6 +287,7 @@ impl Default for RectifierConfig {
             request_media_fallback: true,
             request_media_heuristic: true,
             codex_native_http_passthrough: false,
+            codex_usage_gate_bypass: false,
         }
     }
 }

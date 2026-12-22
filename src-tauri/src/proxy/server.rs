@@ -521,6 +521,12 @@ impl ProxyServer {
             .route("/alpha/search", post(handlers::handle_alpha_search))
             .route("/v1/alpha/search", post(handlers::handle_alpha_search))
             .route("/v1/v1/alpha/search", post(handlers::handle_alpha_search))
+            // Codex Desktop app-server 经 CODEX_APP_SERVER_CHATGPT_BASE_URL 指回
+            // 本地代理的 ChatGPT backend-api（usage 额度轮询等）。
+            .route(
+                "/backend-api/{*path}",
+                any(handlers::handle_codex_backend_api),
+            )
             .route(
                 "/codex/v1/alpha/search",
                 post(handlers::handle_alpha_search),
@@ -804,6 +810,87 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["error"]["type"], "authentication_error");
         assert_eq!(body["error"]["code"], "external_openai_api_disabled");
+    }
+
+    /// 启动一个固定返回 usage JSON 的 backend-api mock 上游。
+    async fn spawn_codex_usage_mock(body: Value) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/backend-api/codex/usage",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind usage mock");
+        let addr = listener.local_addr().expect("usage mock addr");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("usage mock serve");
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn codex_backend_usage_bypass_rewrites_allowed_and_off_passes_through() {
+        // 合并为单个测试：两个分支共享同一 env 覆盖，避免并行测试互相踩环境变量。
+        let (base, _task) = spawn_codex_usage_mock(json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": false,
+                "limit_reached": true,
+                "primary_window": {"used_percent": 100, "reset_at": 1798346450}
+            }
+        }))
+        .await;
+        std::env::set_var("CCSM_CODEX_BACKEND_API_BASE", &base);
+
+        let (server, db) = build_test_server();
+        db.set_rectifier_config(&crate::proxy::types::RectifierConfig {
+            codex_usage_gate_bypass: true,
+            ..Default::default()
+        })
+        .expect("enable usage gate bypass");
+
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/backend-api/codex/usage")
+                    .header("authorization", "Bearer desktop-token")
+                    .header("x-cc-switch-proxy-mode", "router")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("bypass response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["rate_limit"]["allowed"], true);
+        assert_eq!(body["rate_limit"]["limit_reached"], false);
+        assert_eq!(body["rate_limit"]["primary_window"]["used_percent"], 100);
+        assert_eq!(body["plan_type"], "pro");
+
+        db.set_rectifier_config(&crate::proxy::types::RectifierConfig::default())
+            .expect("disable usage gate bypass");
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/backend-api/codex/usage")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("passthrough response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["rate_limit"]["allowed"], false);
+        assert_eq!(body["rate_limit"]["limit_reached"], true);
+
+        std::env::remove_var("CCSM_CODEX_BACKEND_API_BASE");
     }
 
     #[tokio::test]

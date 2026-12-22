@@ -5,6 +5,21 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-33] - 2026-12-22
+
+### Added
+
+- **Rectifier → Codex: "Usage-limit gate bypass" switch** (default off). The
+  Codex Desktop app-server polls `GET {chatgpt-base}/backend-api/codex/usage`
+  and, when `rate_limit.allowed` is false, blocks **every** turn in the app —
+  including models routed to local vLLM/DeepSeek that consume no ChatGPT
+  quota. With the switch on, the local proxy serves `/backend-api/*` (point
+  the app at it via `CODEX_APP_SERVER_CHATGPT_BASE_URL=http://127.0.0.1:15721`):
+  the usage response is forwarded from the real backend with `allowed→true`
+  and `limit_reached→false` rewritten (percentages and reset times kept for
+  display), and an unreachable upstream fails open as allowed. GPT models
+  still return the upstream 429 per turn; third-party models keep chatting.
+
 ## [3.20.4-32] - 2026-12-18
 
 ### Fixed

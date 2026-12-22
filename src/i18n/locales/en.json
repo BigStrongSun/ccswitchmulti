@@ -442,7 +442,9 @@
         "mediaHeuristicDescription": "Before sending, strips images for models in the built-in confirmed text-only registry. Turning this off only disables the proxy's registry-based preflight; declared text-only handling and upstream-error fallback remain, and Codex model-catalog capability declarations are unchanged",
         "codexGroup": "Codex",
         "codexNativeHttpPassthrough": "Codex Native HTTP Passthrough (Experimental)",
-        "codexNativeHttpPassthroughDescription": "When enabled, eligible official Codex native-auth requests are forwarded with the client's original HTTP headers and request body bytes: Accept-Encoding, header order, and raw JSON are preserved, and request-body normalization and compression are skipped. Use it to test relay detection and capacity issues. Requests that need compatibility repairs still use the existing rectifier pipeline. Turning it off restores the previous behavior"
+        "codexNativeHttpPassthroughDescription": "When enabled, eligible official Codex native-auth requests are forwarded with the client's original HTTP headers and request body bytes: Accept-Encoding, header order, and raw JSON are preserved, and request-body normalization and compression are skipped. Use it to test relay detection and capacity issues. Requests that need compatibility repairs still use the existing rectifier pipeline. Turning it off restores the previous behavior",
+        "codexUsageGateBypass": "Usage-limit gate bypass",
+        "codexUsageGateBypassDescription": "The local proxy serves Codex Desktop's /backend-api/codex/usage polling (requires CODEX_APP_SERVER_CHATGPT_BASE_URL=http://127.0.0.1:15721 for the app), rewriting allowed to true and limit_reached to false while keeping percentages and reset times for display. When the ChatGPT weekly quota is exhausted, turns on third-party models such as qwen/deepseek are no longer blocked app-wide; GPT models still return the upstream 429. Turning it off restores the previous behavior"
       },
       "optimizer": {
         "title": "Bedrock Request Optimizer",
