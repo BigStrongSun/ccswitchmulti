@@ -5,6 +5,19 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-36] - 2026-12-23
+
+### Fixed
+
+- **Codex login-state endpoint `/api/codex/*` now served too** (v33 family
+  regression): with `CODEX_APP_SERVER_CHATGPT_BASE_URL` pointed at CCSM, the
+  app-server fetches account/login state from `{base}/api/codex/accounts/check`
+  (and `{base}/api/codex/ps/mcp`), not only `{base}/backend-api/*`. Those
+  paths 404'd locally, causing a retry storm and making the account menu fall
+  back to showing the provider name instead of the real workspace state. The
+  same gateway handler now serves `/api/codex/{*path}` with full header
+  passthrough.
+
 ## [3.20.4-35] - 2026-12-23
 
 ### Fixed

@@ -527,6 +527,12 @@ impl ProxyServer {
                 "/backend-api/{*path}",
                 any(handlers::handle_codex_backend_api),
             )
+            // 同一 app-server 的登录/账号与 ps-mcp 检查走 {base}/api/codex/*；
+            // 不注册会以 404 触发重试风暴并让账号面板回退成 provider 名。
+            .route(
+                "/api/codex/{*path}",
+                any(handlers::handle_codex_backend_api),
+            )
             .route(
                 "/codex/v1/alpha/search",
                 post(handlers::handle_alpha_search),
@@ -823,6 +829,10 @@ mod tests {
                 }
             }),
         );
+        let app = app.route(
+            "/api/codex/accounts/check",
+            get(|| async { Json(json!({"accounts": {"acct-1": {"features": []}}})) }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind usage mock");
@@ -900,6 +910,23 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["rate_limit"]["allowed"], false);
         assert_eq!(body["rate_limit"]["limit_reached"], true);
+
+        // 登录/账号检查路径必须以透传 200 到达 mock，而不是本地 404 重试风暴。
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/codex/accounts/check")
+                    .header("authorization", "Bearer desktop-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("accounts check response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body["accounts"].is_object());
 
         std::env::remove_var("CCSM_CODEX_BACKEND_API_BASE");
     }
