@@ -522,15 +522,24 @@ impl ProxyServer {
             .route("/v1/alpha/search", post(handlers::handle_alpha_search))
             .route("/v1/v1/alpha/search", post(handlers::handle_alpha_search))
             // Codex Desktop app-server 经 CODEX_APP_SERVER_CHATGPT_BASE_URL 指回
-            // 本地代理的 ChatGPT backend-api（usage 额度轮询等）。
+            // 本地代理后，会向该基址请求一整族 ChatGPT 站点路径（usage、accounts/check、
+            // statsig、plugins、analytics-events、.well-known 等）。全部接入同一个
+            // 网关处理器转发到 chatgpt.com；usage 额外受“额度 gate 旁路”改写。
+            // /codex 只接实测到的 analytics-events 族，避免抢走 /codex/v1/* 的
+            // provider raw-passthrough 语义。
             .route(
                 "/backend-api/{*path}",
                 any(handlers::handle_codex_backend_api),
             )
-            // 同一 app-server 的登录/账号与 ps-mcp 检查走 {base}/api/codex/*；
-            // 不注册会以 404 触发重试风暴并让账号面板回退成 provider 名。
+            .route("/api/{*path}", any(handlers::handle_codex_backend_api))
+            .route("/ps/{*path}", any(handlers::handle_codex_backend_api))
+            .route("/plugins/{*path}", any(handlers::handle_codex_backend_api))
             .route(
-                "/api/codex/{*path}",
+                "/codex/analytics-events/{*path}",
+                any(handlers::handle_codex_backend_api),
+            )
+            .route(
+                "/.well-known/{*path}",
                 any(handlers::handle_codex_backend_api),
             )
             .route(
@@ -833,6 +842,10 @@ mod tests {
             "/api/codex/accounts/check",
             get(|| async { Json(json!({"accounts": {"acct-1": {"features": []}}})) }),
         );
+        let app = app.route(
+            "/ps/plugins/installed",
+            get(|| async { Json(json!({"installed": []})) }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind usage mock");
@@ -927,6 +940,23 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_json(response).await;
         assert!(body["accounts"].is_object());
+
+        // 插件目录族 /ps/* 同样必须走网关而不是本地 404。
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/ps/plugins/installed?limit=200")
+                    .header("authorization", "Bearer desktop-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("ps plugins response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body["installed"].is_array());
 
         std::env::remove_var("CCSM_CODEX_BACKEND_API_BASE");
     }

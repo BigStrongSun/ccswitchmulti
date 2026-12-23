@@ -5,6 +5,23 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-37] - 2026-12-23
+
+### Fixed
+
+- **Codex gateway now serves the full ChatGPT site path families** (v33
+  family regression, second iteration): the app-server behind
+  `CODEX_APP_SERVER_CHATGPT_BASE_URL` requests not only `/backend-api/*` but
+  also `/api/codex/*` (accounts/check, statsig/bootstrap, ps/mcp),
+  `/ps/plugins/*`, `/plugins/featured`, `/codex/analytics-events/*` and
+  `/.well-known/*`. v36 added only `/api/codex/*`, and its full-header
+  passthrough broke on the 928 KB SPA HTML response (hyper closed the
+  connection; the app showed "failed to load account info"). Now all six
+  families route through the gateway handler, and responses carry a
+  whitelist of headers the app-server actually needs (content-type,
+  set-cookie, cache-control, etag, last-modified, vary, cf-ray,
+  x-oai-request-id, x-request-id) instead of browser noise.
+
 ## [3.20.4-36] - 2026-12-23
 
 ### Fixed

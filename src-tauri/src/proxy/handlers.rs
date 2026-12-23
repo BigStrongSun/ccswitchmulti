@@ -1454,12 +1454,14 @@ fn backend_api_error_response(status: StatusCode, message: String) -> axum::resp
 }
 
 /// 处理 Codex Desktop app-server 因 `CODEX_APP_SERVER_CHATGPT_BASE_URL` 指回本地
-/// 代理而转发的 ChatGPT backend-api 请求（当前主要是 `GET /backend-api/codex/usage`）。
+/// 代理而转发的 ChatGPT 站点请求：`/backend-api/*`、`/api/*`、`/ps/*`、
+/// `/plugins/*`、`/codex/{非v1}*`、`/.well-known/*`。
 ///
 /// 行为:
 /// - 整流器「额度 gate 旁路」开启且路径是 usage：转发上游后把 `allowed` 改写为
 ///   true、`limit_reached` 改写为 false；上游不可达时 fail-open 返回 allowed=true。
-/// - 其余路径或开关关闭：透传上游状态码与 JSON 正文。
+/// - 其余路径或开关关闭：透传上游状态码与正文，响应头按白名单回传
+///   （content-type/set-cookie/cf-ray/x-oai-request-id 等）。
 pub async fn handle_codex_backend_api(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
@@ -1507,24 +1509,24 @@ pub async fn handle_codex_backend_api(
     match builder.send().await {
         Ok(upstream) => {
             let status = upstream.status();
-            // 保留上游全部响应头（登录/会话依赖 set-cookie，排障依赖 cf-ray、
-            // x-oai-request-id）；只剔除逐跳头与会被重建的长度/编码头。
+            // 只回传 app-server 需要的白名单头。chatgpt.com 的 HTML 响应带
+            // CSP/server-timing/link/report-to/transfer-encoding 等大量浏览器
+            // 噪声，全量复制曾导致 hyper 连接被掐断（accounts/check 整页失败）。
+            const GATEWAY_RESPONSE_HEADERS: &[&str] = &[
+                "content-type",
+                "set-cookie",
+                "cache-control",
+                "etag",
+                "last-modified",
+                "vary",
+                "cf-ray",
+                "x-oai-request-id",
+                "x-request-id",
+            ];
             let upstream_headers: Vec<(axum::http::HeaderName, axum::http::HeaderValue)> = upstream
                 .headers()
                 .iter()
-                .filter(|(name, _)| {
-                    !matches!(
-                        name.as_str(),
-                        "connection"
-                            | "keep-alive"
-                            | "proxy-authenticate"
-                            | "proxy-authorization"
-                            | "te"
-                            | "trailer"
-                            | "upgrade"
-                            | "content-length"
-                    )
-                })
+                .filter(|(name, _)| GATEWAY_RESPONSE_HEADERS.contains(&name.as_str()))
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
             let bytes = match upstream.bytes().await {
