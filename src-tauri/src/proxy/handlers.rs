@@ -1507,10 +1507,26 @@ pub async fn handle_codex_backend_api(
     match builder.send().await {
         Ok(upstream) => {
             let status = upstream.status();
-            let content_type = upstream
+            // 保留上游全部响应头（登录/会话依赖 set-cookie，排障依赖 cf-ray、
+            // x-oai-request-id）；只剔除逐跳头与会被重建的长度/编码头。
+            let upstream_headers: Vec<(axum::http::HeaderName, axum::http::HeaderValue)> = upstream
                 .headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .cloned();
+                .iter()
+                .filter(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "connection"
+                            | "keep-alive"
+                            | "proxy-authenticate"
+                            | "proxy-authorization"
+                            | "te"
+                            | "trailer"
+                            | "upgrade"
+                            | "content-length"
+                    )
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
             let bytes = match upstream.bytes().await {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -1520,17 +1536,14 @@ pub async fn handle_codex_backend_api(
                     )
                 }
             };
+            let mut response_builder = axum::response::Response::builder().status(status);
+            for (name, value) in &upstream_headers {
+                response_builder = response_builder.header(name.clone(), value.clone());
+            }
             if bypass {
                 if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
                     if rewrite_codex_usage_gate_bypass(&mut value) {
-                        return axum::response::Response::builder()
-                            .status(status)
-                            .header(
-                                axum::http::header::CONTENT_TYPE,
-                                content_type.clone().unwrap_or_else(|| {
-                                    axum::http::HeaderValue::from_static("application/json")
-                                }),
-                            )
+                        return response_builder
                             .body(axum::body::Body::from(value.to_string()))
                             .unwrap_or_else(|error| {
                                 backend_api_error_response(
@@ -1540,11 +1553,6 @@ pub async fn handle_codex_backend_api(
                             });
                     }
                 }
-            }
-            let mut response_builder = axum::response::Response::builder().status(status);
-            if let Some(content_type) = content_type {
-                response_builder =
-                    response_builder.header(axum::http::header::CONTENT_TYPE, content_type);
             }
             response_builder
                 .body(axum::body::Body::from(bytes))

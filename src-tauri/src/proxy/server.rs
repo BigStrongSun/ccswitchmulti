@@ -818,7 +818,9 @@ mod tests {
             "/backend-api/codex/usage",
             get(move || {
                 let body = body.clone();
-                async move { Json(body) }
+                async move {
+                    ([(header::SET_COOKIE, "t=1; Path=/; Secure")], Json(body)).into_response()
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -866,6 +868,15 @@ mod tests {
             .await
             .expect("bypass response");
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .count(),
+            1,
+            "session set-cookie must survive the backend-api passthrough"
+        );
         let body = response_json(response).await;
         assert_eq!(body["rate_limit"]["allowed"], true);
         assert_eq!(body["rate_limit"]["limit_reached"], false);

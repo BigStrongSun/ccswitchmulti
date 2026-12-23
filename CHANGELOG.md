@@ -5,6 +5,19 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-35] - 2026-12-23
+
+### Fixed
+
+- **`/backend-api/*` passthrough no longer drops response headers** (v33
+  regression): the Codex usage/gate handler copied only `content-type` from
+  the upstream response, swallowing Cloudflare `set-cookie` session cookies
+  (plus `cf-ray`, `x-oai-request-id`, etc.). With
+  `CODEX_APP_SERVER_CHATGPT_BASE_URL` pointing the app-server at CCSM, the
+  lost cookies could disturb login/session state checks. All non-hop-by-hop
+  response headers are now forwarded in both the bypass-rewrite and plain
+  passthrough branches.
+
 ## [3.20.4-34] - 2026-12-22
 
 ### Changed
