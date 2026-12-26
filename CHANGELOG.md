@@ -5,6 +5,24 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-38] - 2026-12-26
+
+### Fixed
+
+- **Codex usage-gate bypass keeps workspace routing available**: with
+  `CODEX_APP_SERVER_CHATGPT_BASE_URL` pointed at CCSM, app-server 0.180 uses
+  the CodexApi path style and discovers workspace routing via
+  `GET {base}/api/codex/accounts/check`. chatgpt.com serves SPA HTML for that
+  path, so `account/read` failed with `workspace routing discovery failed` and
+  Codex Desktop showed "无法加载工作空间设置". The gateway now maps that path to
+  `/backend-api/wham/accounts/check` and rewrites
+  `workspace_backend_origin: "NO_CONSTRAINT"` to the real upstream origin
+  (`https://chatgpt.com`), preserving account data. It also maps CodexApi
+  `/api/codex/usage` to `/backend-api/codex/usage` and
+  `/api/codex/rate-limit-reset-credits*` to the WHAM equivalents, so the usage
+  gate bypass rewrite applies to the endpoint the new app-server actually
+  calls (the rewrite itself remains gated by the bypass switch).
+
 ## [3.20.4-37] - 2026-12-23
 
 ### Fixed

@@ -843,6 +843,38 @@ mod tests {
             get(|| async { Json(json!({"accounts": {"acct-1": {"features": []}}})) }),
         );
         let app = app.route(
+            "/backend-api/wham/accounts/check",
+            get(|| async {
+                Json(json!({
+                    "accounts": [{
+                        "id": "acct-1",
+                        "name": "Main",
+                        "structure": "personal",
+                        "plan_type": "pro",
+                        "can_access_with_session": true,
+                        "is_deactivated": false,
+                        "is_fedramp_compliant_workspace": false,
+                        "workspace_backend_origin": "NO_CONSTRAINT",
+                        "account_routing_override": "NO_CONSTRAINT"
+                    }],
+                    "account_ordering": ["acct-1"],
+                    "default_account_id": "acct-1"
+                }))
+            }),
+        );
+        let app = app.route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(|| async {
+                Json(json!({
+                    "credits": [],
+                    "available_count": 0,
+                    "total_earned_count": 0,
+                    "immediate_reset_purchase_eligible": false,
+                    "history_enabled": true
+                }))
+            }),
+        );
+        let app = app.route(
             "/ps/plugins/installed",
             get(|| async { Json(json!({"installed": []})) }),
         );
@@ -906,6 +938,80 @@ mod tests {
         assert_eq!(body["rate_limit"]["primary_window"]["used_percent"], 100);
         assert_eq!(body["plan_type"], "pro");
 
+        // 旁路开启时，app-server 的 workspace routing 发现必须拿到真实账户 JSON；
+        // 不能透传 chatgpt.com 的 SPA HTML，且 NO_CONSTRAINT 必须改写为真实 origin。
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/codex/accounts/check")
+                    .header("authorization", "Bearer desktop-token")
+                    .header("chatgpt-account-id", "acct-1")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("workspace routing accounts check response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "accounts/check must return JSON, not HTML"
+        );
+        let body = response_json(response).await;
+        assert!(body["accounts"].is_array());
+        assert_eq!(body["accounts"][0]["id"], "acct-1");
+        assert_eq!(
+            body["accounts"][0]["workspace_backend_origin"],
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            body["accounts"][0]["account_routing_override"],
+            "NO_CONSTRAINT"
+        );
+        assert_eq!(body["accounts"][0]["name"], "Main");
+
+        // 新版 app-server 用 CodexApi 风格：额度接口是 /api/codex/usage。
+        // 网关必须改请求到真实后端并继续应用旁路改写。
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/codex/usage")
+                    .header("authorization", "Bearer desktop-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("codex api usage bypass response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["rate_limit"]["allowed"], true);
+        assert_eq!(body["rate_limit"]["limit_reached"], false);
+        assert_eq!(body["rate_limit"]["primary_window"]["used_percent"], 100);
+
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/codex/rate-limit-reset-credits")
+                    .header("authorization", "Bearer desktop-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("rate limit reset credits response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body["credits"].is_array());
+        assert_eq!(body["available_count"], 0);
+
         db.set_rectifier_config(&crate::proxy::types::RectifierConfig::default())
             .expect("disable usage gate bypass");
         let response = server
@@ -924,7 +1030,24 @@ mod tests {
         assert_eq!(body["rate_limit"]["allowed"], false);
         assert_eq!(body["rate_limit"]["limit_reached"], true);
 
-        // 登录/账号检查路径必须以透传 200 到达 mock，而不是本地 404 重试风暴。
+        // 旁路关闭时 /api/codex/usage 仍映射到真实后端 JSON，但不得改写 allowed。
+        let response = server
+            .build_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/codex/usage")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("codex api usage passthrough response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["rate_limit"]["allowed"], false);
+        assert_eq!(body["rate_limit"]["limit_reached"], true);
+
+        // 账号检查映射与旁路开关无关：旁路关闭时仍必须返回 workspace routing JSON。
         let response = server
             .build_router()
             .oneshot(
@@ -939,7 +1062,11 @@ mod tests {
             .expect("accounts check response");
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_json(response).await;
-        assert!(body["accounts"].is_object());
+        assert!(body["accounts"].is_array());
+        assert_eq!(
+            body["accounts"][0]["workspace_backend_origin"],
+            "https://chatgpt.com"
+        );
 
         // 插件目录族 /ps/* 同样必须走网关而不是本地 404。
         let response = server

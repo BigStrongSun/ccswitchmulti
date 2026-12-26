@@ -1443,6 +1443,282 @@ pub(crate) fn rewrite_codex_usage_gate_bypass(value: &mut Value) -> bool {
     true
 }
 
+/// app-server 在自定义 ChatGPT base（本地网关）下走 CodexApi 路径风格，会从
+/// `{base}/api/codex/accounts/check` 做 workspace routing 发现。chatgpt.com 该
+/// 路径只返回 SPA HTML，真正的账户检查数据在 `/backend-api/wham/accounts/check`。
+///
+/// `wham/accounts/check` 对无区域约束的账户返回 `workspace_backend_origin:
+/// "NO_CONSTRAINT"`，app-server 会回退用 `chatgpt_base_url` 本身作为 workspace
+/// backend；本地网关是 HTTP，会被 app-server 的 HTTPS origin 校验拒绝。因此本地
+/// 网关作为透明代理返回真实上游 origin（默认 `https://chatgpt.com`）。
+///
+/// 返回 `true` 表示已识别并改写 `accounts`（兼容 list 与 legacy map 两种结构）。
+pub(crate) fn rewrite_codex_workspace_routing_accounts_check(
+    value: &mut Value,
+    backend_origin: &str,
+) -> bool {
+    fn normalize_account(object: &mut serde_json::Map<String, Value>, backend_origin: &str) {
+        let backend = object
+            .get("workspace_backend_origin")
+            .and_then(Value::as_str);
+        if backend.is_none() || backend == Some("NO_CONSTRAINT") {
+            object.insert(
+                "workspace_backend_origin".to_string(),
+                json!(backend_origin),
+            );
+        }
+        if object
+            .get("account_routing_override")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            object.insert(
+                "account_routing_override".to_string(),
+                json!("NO_CONSTRAINT"),
+            );
+        }
+    }
+
+    let Some(root) = value.as_object_mut() else {
+        return false;
+    };
+    let Some(accounts) = root.get_mut("accounts") else {
+        return false;
+    };
+    match accounts {
+        Value::Array(entries) => {
+            for entry in entries {
+                if let Some(object) = entry.as_object_mut() {
+                    normalize_account(object, backend_origin);
+                }
+            }
+            true
+        }
+        Value::Object(map) => {
+            for entry in map.values_mut() {
+                if let Some(account) = entry.get_mut("account").and_then(Value::as_object_mut) {
+                    normalize_account(account, backend_origin);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 本地网关代理的真实 ChatGPT workspace origin。测试的 `CCSM_CODEX_BACKEND_API_BASE`
+/// 可能是 HTTP mock；app-server 只接受 HTTPS origin，因此非 HTTPS 时回退到
+/// `https://chatgpt.com`。
+fn codex_workspace_backend_origin() -> String {
+    codex_workspace_backend_origin_from_base(&codex_backend_api_base())
+}
+
+fn codex_workspace_backend_origin_from_base(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if !authority.is_empty() && !authority.contains('@') {
+            return format!("https://{authority}");
+        }
+    }
+    "https://chatgpt.com".to_string()
+}
+
+#[cfg(test)]
+mod codex_gate_bypass_routing_tests {
+    use super::*;
+
+    #[test]
+    fn accounts_check_rewrites_no_constraint_origin_in_list() {
+        let mut value = json!({
+            "accounts": [
+                {
+                    "id": "acct-1",
+                    "name": "Main",
+                    "workspace_backend_origin": "NO_CONSTRAINT",
+                    "account_routing_override": "NO_CONSTRAINT"
+                },
+                {
+                    "id": "acct-2",
+                    "workspace_backend_origin": "https://gov.chatgpt.com",
+                    "account_routing_override": "us_cr"
+                }
+            ],
+            "account_ordering": ["acct-1", "acct-2"],
+            "default_account_id": "acct-1"
+        });
+        assert!(rewrite_codex_workspace_routing_accounts_check(
+            &mut value,
+            "https://chatgpt.com"
+        ));
+        assert_eq!(
+            value["accounts"][0]["workspace_backend_origin"],
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            value["accounts"][0]["account_routing_override"],
+            "NO_CONSTRAINT"
+        );
+        assert_eq!(value["accounts"][0]["name"], "Main");
+        assert_eq!(
+            value["accounts"][1]["workspace_backend_origin"],
+            "https://gov.chatgpt.com"
+        );
+        assert_eq!(value["accounts"][1]["account_routing_override"], "us_cr");
+    }
+
+    #[test]
+    fn accounts_check_rewrites_legacy_map_and_fills_routing_fields() {
+        let mut value = json!({
+            "accounts": {
+                "acct-1": {
+                    "account": {
+                        "account_id": "acct-1",
+                        "plan_type": "pro",
+                        "workspace_backend_origin": "NO_CONSTRAINT",
+                        "account_routing_override": "NO_CONSTRAINT"
+                    }
+                }
+            },
+            "account_ordering": ["acct-1"],
+            "default_account_id": "acct-1"
+        });
+        assert!(rewrite_codex_workspace_routing_accounts_check(
+            &mut value,
+            "https://chatgpt.com"
+        ));
+        let account = &value["accounts"]["acct-1"]["account"];
+        assert_eq!(account["workspace_backend_origin"], "https://chatgpt.com");
+        assert_eq!(account["account_routing_override"], "NO_CONSTRAINT");
+        assert_eq!(account["plan_type"], "pro");
+
+        let mut missing = json!({
+            "accounts": [{"id": "acct-1"}]
+        });
+        assert!(rewrite_codex_workspace_routing_accounts_check(
+            &mut missing,
+            "https://chatgpt.com"
+        ));
+        assert_eq!(
+            missing["accounts"][0]["workspace_backend_origin"],
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            missing["accounts"][0]["account_routing_override"],
+            "NO_CONSTRAINT"
+        );
+    }
+
+    #[test]
+    fn accounts_check_without_accounts_returns_false() {
+        let mut value = json!({"detail": "Not Found"});
+        assert!(!rewrite_codex_workspace_routing_accounts_check(
+            &mut value,
+            "https://chatgpt.com"
+        ));
+    }
+
+    #[test]
+    fn workspace_backend_origin_uses_https_upstream_origin() {
+        assert_eq!(
+            codex_workspace_backend_origin_from_base("https://chatgpt.com"),
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            codex_workspace_backend_origin_from_base("https://chatgpt.com/backend-api/"),
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            codex_workspace_backend_origin_from_base("https://user:pass@chatgpt.com"),
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            codex_workspace_backend_origin_from_base("http://127.0.0.1:15721"),
+            "https://chatgpt.com"
+        );
+    }
+}
+
+/// 取 wham 账户检查 JSON 并改写成 app-server 的 workspace routing 发现响应。
+async fn handle_codex_workspace_routing_accounts_check(
+    parts: &axum::http::request::Parts,
+) -> axum::response::Response {
+    let upstream_url = format!(
+        "{}/backend-api/wham/accounts/check",
+        codex_backend_api_base().trim_end_matches('/')
+    );
+    let mut builder = super::http_client::get().request(axum::http::Method::GET, &upstream_url);
+    for (name, value) in &parts.headers {
+        let lower = name.as_str();
+        if matches!(
+            lower,
+            "host" | "content-length" | "connection" | "accept-encoding" | "transfer-encoding"
+        ) || lower.starts_with("x-cc-switch-")
+        {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    let upstream = match builder.send().await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            return backend_api_error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("workspace routing discovery upstream request failed: {error}"),
+            )
+        }
+    };
+    let status = upstream.status();
+    let content_type = upstream
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned();
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return backend_api_error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to read workspace routing discovery response: {error}"),
+            )
+        }
+    };
+    if !status.is_success() {
+        let mut response_builder = axum::response::Response::builder().status(status);
+        if let Some(content_type) = content_type {
+            response_builder =
+                response_builder.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        return response_builder
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|error| {
+                backend_api_error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            });
+    }
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return backend_api_error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("workspace routing discovery response was not JSON: {error}"),
+            )
+        }
+    };
+    let backend_origin = codex_workspace_backend_origin();
+    if !rewrite_codex_workspace_routing_accounts_check(&mut value, &backend_origin) {
+        return backend_api_error_response(
+            StatusCode::BAD_GATEWAY,
+            "workspace routing discovery response has no accounts".to_string(),
+        );
+    }
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(value.to_string()))
+        .unwrap_or_else(|error| {
+            backend_api_error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })
+}
+
 fn backend_api_error_response(status: StatusCode, message: String) -> axum::response::Response {
     axum::response::Response::builder()
         .status(status)
@@ -1458,9 +1734,16 @@ fn backend_api_error_response(status: StatusCode, message: String) -> axum::resp
 /// `/plugins/*`、`/codex/{非v1}*`、`/.well-known/*`。
 ///
 /// 行为:
+/// - `/api/codex/accounts/check`：改请求
+///   `chatgpt.com/backend-api/wham/accounts/check`，把账户检查 JSON 改写为
+///   app-server 可用的 workspace routing（避免 SPA HTML 导致 discovery 失败）。
+/// - `/api/codex/usage`：CodexApi 风格的额度轮询改请求
+///   `chatgpt.com/backend-api/codex/usage`（chatgpt.com 的 `/api/codex/usage`
+///   只是 SPA HTML）；`/api/codex/rate-limit-reset-credits*` 同理改请求
+///   `/backend-api/wham/rate-limit-reset-credits*`。
 /// - 整流器「额度 gate 旁路」开启且路径是 usage：转发上游后把 `allowed` 改写为
 ///   true、`limit_reached` 改写为 false；上游不可达时 fail-open 返回 allowed=true。
-/// - 其余路径或开关关闭：透传上游状态码与正文，响应头按白名单回传
+/// - 其余路径：透传上游状态码与正文，响应头按白名单回传
 ///   （content-type/set-cookie/cf-ray/x-oai-request-id 等）。
 pub async fn handle_codex_backend_api(
     State(state): State<ProxyState>,
@@ -1473,14 +1756,31 @@ pub async fn handle_codex_backend_api(
         .query()
         .map(|value| format!("?{value}"))
         .unwrap_or_default();
-    let upstream_url = format!("{}{}{}", codex_backend_api_base(), path, query);
+    if parts.method == axum::http::Method::GET && path == "/api/codex/accounts/check" {
+        return handle_codex_workspace_routing_accounts_check(&parts).await;
+    }
+    let gate_bypass = state
+        .db
+        .get_rectifier_config()
+        .unwrap_or_default()
+        .codex_usage_gate_bypass;
+    let upstream_path = if path == "/api/codex/usage" {
+        "/backend-api/codex/usage".to_string()
+    } else if path == "/api/codex/rate-limit-reset-credits" {
+        "/backend-api/wham/rate-limit-reset-credits".to_string()
+    } else if let Some(rest) = path.strip_prefix("/api/codex/rate-limit-reset-credits/") {
+        format!("/backend-api/wham/rate-limit-reset-credits/{rest}")
+    } else {
+        path.clone()
+    };
+    let upstream_url = format!(
+        "{}{}{}",
+        codex_backend_api_base().trim_end_matches('/'),
+        upstream_path,
+        query
+    );
     let is_usage = path.ends_with("/codex/usage");
-    let bypass = is_usage
-        && state
-            .db
-            .get_rectifier_config()
-            .unwrap_or_default()
-            .codex_usage_gate_bypass;
+    let bypass = is_usage && gate_bypass;
 
     let mut builder = super::http_client::get().request(parts.method.clone(), &upstream_url);
     for (name, value) in &parts.headers {
