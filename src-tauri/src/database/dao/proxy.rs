@@ -53,6 +53,23 @@ pub(crate) fn validate_pricing_source(value: &str) -> Result<&str, AppError> {
 }
 
 impl Database {
+    pub(crate) fn codex_agent_replay_errors(
+        &self,
+        session_id: &str,
+        provider_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn.prepare_cached(
+            "SELECT error_message FROM proxy_request_logs
+             WHERE session_id = ?1 AND provider_id = ?2 AND app_type = 'codex'
+               AND data_source = 'proxy' AND status_code = 400
+               AND instr(error_message, 'invalid_encrypted_content') > 0
+             ORDER BY created_at DESC LIMIT 32",
+        )?;
+        let rows = stmt.query_map([session_id, provider_id], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     // ==================== Global Proxy Config ====================
 
     /// 获取全局代理配置（统一字段）

@@ -2759,6 +2759,34 @@ impl RequestForwarder {
         // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
         let mut mapped_body = normalize_thinking_type(mapped_body);
 
+        if matches!(app_type, AppType::Codex)
+            && super::providers::is_codex_responses_endpoint(endpoint)
+            && extensions.get::<VerifiedExternalAgentRequest>().is_none()
+        {
+            use super::providers::codex_multi_agent::{project_agent_history, ReplayTarget};
+            let target =
+                if should_project_codex_agent_messages_for_provider(app_type, provider, endpoint) {
+                    Some(ReplayTarget::ThirdParty)
+                } else {
+                    self.session_client_provided
+                        .then_some(ReplayTarget::Official {
+                            db: self.router.database(),
+                            session: &self.session_id,
+                            provider: &provider.id,
+                        })
+                };
+            if let Some(target) = target {
+                let unavailable = project_agent_history(
+                    &mut mapped_body,
+                    target,
+                    codex_request_metadata.request_kind == "compaction",
+                );
+                if unavailable > 0 {
+                    log::warn!("[CodexRouter] Marked {unavailable} historical agent payload(s) unavailable for this request (provider={})", provider.id);
+                }
+            }
+        }
+
         let projected = project_codex_agent_messages_for_effective_provider(
             app_type,
             provider,
@@ -3324,6 +3352,19 @@ impl RequestForwarder {
             && headers.contains_key(http::HeaderName::from_static(
                 "x-openai-internal-codex-responses-lite",
             ));
+        // Apply the route's tool contract before comparing against the wire
+        // snapshot. Only requests that actually change must leave the raw path.
+        if should_make_codex_v2_agents_plaintext(app_type, codex_router_provider) {
+            let changed = super::providers::openai_compat::make_codex_v2_agents_messages_plaintext(
+                &mut request_body,
+            );
+            if changed > 0 {
+                log::debug!(
+                    "[CodexRouter] Kept {changed} V2 agents message parameter(s) plaintext for cross-provider delivery"
+                );
+            }
+        }
+
         // Codex 原生 HTTP 严格透传（整流器 Codex 实验开关）。
         // 仅在官方原生认证、无协议转换、无模型/媒体改写、请求体无需
         // 兼容修复且拿到客户端原始字节快照时启用；否则保持现有整流管线。
@@ -3415,18 +3456,6 @@ impl RequestForwarder {
                     && !codex_responses_to_anthropic,
                 request_body,
             );
-        }
-        if !codex_native_http_passthrough
-            && should_make_codex_v2_agents_plaintext(app_type, codex_router_provider)
-        {
-            let changed = super::providers::openai_compat::make_codex_v2_agents_messages_plaintext(
-                &mut request_body,
-            );
-            if changed > 0 {
-                log::debug!(
-                    "[CodexRouter] Kept {changed} V2 agents message parameter(s) plaintext for cross-provider delivery"
-                );
-            }
         }
         if matches!(app_type, AppType::Codex)
             && !codex_native_http_passthrough
@@ -10469,6 +10498,66 @@ mod tests {
 
     #[tokio::test]
     async fn codex_native_http_passthrough_falls_back_when_history_needs_repair() {
+        let wire_body = Bytes::from_static(
+            br#"{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"type":"function_call","id":"call_vendor_function","call_id":"call_1","name":"exec_command","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"hi"}]}"#,
+        );
+        let (captured_head, captured_body) = capture_codex_raw_candidate(wire_body, false).await;
+        let captured: Value =
+            serde_json::from_slice(&captured_body).expect("parse captured fallback body");
+        assert!(captured["input"][0].get("id").is_none());
+        assert!(captured_body
+            .windows(b"ccswitch".len())
+            .all(|window| window != b"ccswitch"));
+        assert!(
+            captured_head
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity"),
+            "{captured_head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_passthrough_honors_mixed_agent_schema_only_when_needed() {
+        let wire = Bytes::from_static(
+            br#"{ "model":"gpt-6.2-sol","stream":true,"store":false,"input":[],"tools":[{"type":"namespace","name":"agents","tools":[{"type":"function","name":"send_message","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]}"#,
+        );
+        let (_, official) = capture_codex_raw_candidate(wire.clone(), false).await;
+        assert_eq!(official, wire);
+        let (_, mixed) = capture_codex_raw_candidate(wire, true).await;
+        let body: Value = serde_json::from_slice(&mixed).unwrap();
+        assert_eq!(
+            body.pointer("/tools/0/tools/0/parameters/properties/message"),
+            Some(&json!({"type":"string"}))
+        );
+        let plain = Bytes::from_static(
+            br#"{ "model":"gpt-6.2-sol","stream":true,"store":false,"input":[] }"#,
+        );
+        let (_, unchanged) = capture_codex_raw_candidate(plain.clone(), true).await;
+        assert_eq!(unchanged, plain);
+    }
+
+    #[tokio::test]
+    async fn codex_native_http_passthrough_replays_only_unrejected_reports_on_resolved_route() {
+        let report = |id: &str| {
+            json!({
+                "type":"agent_message","id":id,"author":"/root/worker","recipient":"/root",
+                "content":[{"type":"input_text","text":"Payload:\n"},
+                    {"type":"encrypted_content","encrypted_content":format!("gAAAAA{}", "A".repeat(785))}]
+            })
+        };
+        let good = report("amsg_00000000-0000-4000-8000-000000000002");
+        let body = json!({"model":"gpt-6.2-sol","stream":true,"store":false,"input":[
+            report("amsg_00000000-0000-4000-8000-000000000001"),good,
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+        ]});
+        let (_, sent) = capture_codex_raw_candidate(Bytes::from(body.to_string()), true).await;
+        let captured: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(captured["input"][0]["content"][1]["type"], "input_text");
+        assert_eq!(captured["input"][1]["content"], good["content"]);
+        assert_eq!(captured["input"][2]["content"], body["input"][2]["content"]);
+    }
+
+    async fn capture_codex_raw_candidate(wire_body: Bytes, mixed: bool) -> (String, Vec<u8>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind repair fallback upstream");
@@ -10484,9 +10573,32 @@ mod tests {
         forwarder.preserve_codex_client_originator = true;
         forwarder.rectifier_config.codex_native_http_passthrough = true;
 
-        let wire_body = Bytes::from_static(
-            br#"{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"type":"function_call","id":"call_vendor_function","call_id":"call_1","name":"exec_command","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"hi"}]}"#,
-        );
+        let provider = if mixed {
+            forwarder.session_id = "replay-session".into();
+            forwarder.session_client_provided = true;
+            let db = forwarder.router.database();
+            db.save_provider("codex", &official).unwrap();
+            let error = json!({"error":{"code":"invalid_encrypted_content","message":
+                "The encrypted content for item amsg_00000000-0000-4000-8000-000000000001 could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed."}});
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id,provider_id,app_type,model,latency_ms,status_code,session_id,created_at,error_message)
+                 VALUES ('r','codex-multirouter::route::official','codex','astra',1,400,'replay-session',1,?1)",
+                [format!("上游错误 (400): {error}")],
+            ).unwrap();
+            let mut router = test_provider_with_type(None);
+            router.id = "codex-multirouter".into();
+            router.settings_config = json!({"codexRouting":{"enabled":true,"routes":[
+                {"id":"official","enabled":true,"targetProviderId":official.id,
+                 "match":{"models":["gpt-6.2-sol"]},
+                 "upstream":{"apiFormat":"openai_responses","auth":{"source":"native_codex_auth"}}},
+                {"id":"qwen","enabled":true,"match":{"models":["qwen3.8"]},
+                 "upstream":{"apiFormat":"openai_chat","auth":{"source":"provider_config"}}}
+            ]}});
+            router
+        } else {
+            official
+        };
         let mut wire_headers = HeaderMap::new();
         wire_headers.insert(
             http::header::CONTENT_TYPE,
@@ -10517,24 +10629,12 @@ mod tests {
                 parsed_body,
                 headers,
                 extensions,
-                vec![official],
+                vec![provider],
             )
             .await
             .unwrap_or_else(|error| panic!("forward repair fallback request: {}", error.error));
 
-        let (captured_head, captured_body) = capture.await.expect("capture task");
-        let captured: Value =
-            serde_json::from_slice(&captured_body).expect("parse captured fallback body");
-        assert!(captured["input"][0].get("id").is_none());
-        assert!(captured_body
-            .windows(b"ccswitch".len())
-            .all(|window| window != b"ccswitch"));
-        assert!(
-            captured_head
-                .to_ascii_lowercase()
-                .contains("accept-encoding: identity"),
-            "{captured_head}"
-        );
+        capture.await.expect("capture task")
     }
 
     // 验证只有上游明确返回 Responses-Lite 不支持时，才触发剥头重试。
