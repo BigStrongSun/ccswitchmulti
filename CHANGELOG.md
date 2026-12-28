@@ -5,6 +5,12 @@ All notable changes to CC Switch will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.4-39] - 2026-12-28
+
+- Apply the mixed-provider Codex V2 collaboration policy before choosing native HTTP passthrough. Compatible requests still retain their original bytes.
+- Distinguish historic subagent reports from active assignments during third-party replay and compaction. Keep tool call/result pairs and mark unreadable historical payloads unavailable.
+- On official routes, isolate only a prior subagent report explicitly rejected for the same session, provider and item. Do not rewrite stored conversations or automatically resubmit requests.
+
 ## [3.20.4-38] - 2026-12-26
 
 ### Fixed
